@@ -55,6 +55,8 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.menachem.camdeck.data.AppSettings
 import com.menachem.camdeck.data.ClockPlacement
+import com.menachem.camdeck.data.CustomEvent
+import com.menachem.camdeck.data.HebChange
 import com.menachem.camdeck.data.LayoutMode
 import com.menachem.camdeck.data.Placement
 import com.menachem.camdeck.data.WidgetSlot
@@ -62,12 +64,12 @@ import com.menachem.camdeck.data.ZSpot
 import com.menachem.camdeck.info.CalEvent
 import com.menachem.camdeck.info.CalendarRepository
 import com.menachem.camdeck.info.DailyZmanim
+import com.menachem.camdeck.info.EventStore
 import com.menachem.camdeck.info.HebcalMonth
 import com.menachem.camdeck.info.HebrewDate
 import com.menachem.camdeck.info.HolidayItem
 import com.menachem.camdeck.info.Weather
 import com.menachem.camdeck.info.WeatherRepository
-import com.menachem.camdeck.info.ZmanimRepository
 import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.time.DayOfWeek
@@ -87,7 +89,6 @@ sealed class PanelItem {
     data object Weather : PanelItem()
     data object Month : PanelItem()
     data object Agenda : PanelItem()
-    data object Zmanim : PanelItem()      // Shabbos & Yom Tov (Hebcal)
     data object Daily : PanelItem()       // daily zmanim card
     data class Widget(val slot: WidgetSlot) : PanelItem()
 }
@@ -98,7 +99,6 @@ val PanelItem.sizeKey: String
         PanelItem.Weather -> "weather"
         PanelItem.Month -> "month"
         PanelItem.Agenda -> "agenda"
-        PanelItem.Zmanim -> "shabbos"
         PanelItem.Daily -> "zmanim"
         is PanelItem.Widget -> "w${slot.id}"
     }
@@ -108,7 +108,6 @@ val SIZED_CARDS = listOf(
     "weather" to "Weather",
     "month" to "Month calendar",
     "agenda" to "Upcoming events",
-    "shabbos" to "Shabbos & Yom Tov",
     "zmanim" to "Zmanim card",
 )
 
@@ -123,7 +122,6 @@ fun panelItems(s: AppSettings, where: Placement): List<PanelItem> {
     if (s.weatherPlacement == where) out += PanelItem.Weather
     if (s.monthPlacement == where) out += PanelItem.Month
     if (s.agendaPlacement == where) out += PanelItem.Agenda
-    if (s.zmanimPlacement == where) out += PanelItem.Zmanim
     if (s.zPlacement == where) out += PanelItem.Daily
     s.widgets.filter { it.placement == where }.forEach { out += PanelItem.Widget(it) }
     return out
@@ -131,7 +129,7 @@ fun panelItems(s: AppSettings, where: Placement): List<PanelItem> {
 
 /**
  * Vertical, scrollable column of cards beside the camera. A card with a height set in
- * Settings → Display → Card sizes gets exactly that height and lays itself out to fit it.
+ * Settings → Screen layout → Card sizes gets exactly that height and lays itself out to fit it.
  */
 @Composable
 fun SidePanel(activity: MainActivity, settings: AppSettings, items: List<PanelItem>, modifier: Modifier) {
@@ -163,7 +161,6 @@ fun PanelItemView(activity: MainActivity, settings: AppSettings, item: PanelItem
         PanelItem.Weather -> WeatherCard(settings, modifier)
         PanelItem.Month -> MonthCalendarCard(settings, compact, modifier)
         PanelItem.Agenda -> AgendaCard(compact, modifier)
-        PanelItem.Zmanim -> ShabbosCard(compact, modifier)
         PanelItem.Daily -> ZmanimCard(settings, modifier)
         is PanelItem.Widget -> WidgetCard(activity, settings, item.slot, compact, modifier)
     }
@@ -199,15 +196,21 @@ private fun timePattern(s: AppSettings) = when {
     else -> "h:mm"
 }
 
-/** True after today's shkiah (from the zmanim, else the weather sunset): the Hebrew date has advanced. */
-private fun isAfterSunset(day: DailyZmanim.Day? = DailyZmanim.state.value.day): Boolean {
+/**
+ * True once the Hebrew date has moved to tomorrow, per Settings → Clock & Hebrew date:
+ * at shkiah or tzeis (from today's zmanim; the weather sunset is the fallback) or at midnight.
+ */
+internal fun hebRolled(s: AppSettings, day: DailyZmanim.Day? = DailyZmanim.state.value.day): Boolean {
     val now = LocalDateTime.now()
-    day?.entries?.firstOrNull { it.key == "shkiah" }?.time?.let { sk ->
-        if (sk.toLocalDate() == now.toLocalDate()) return now.isAfter(sk)
+    if (s.hebChange == HebChange.MIDNIGHT) return false
+    val key = if (s.hebChange == HebChange.TZEIS) "tzeis" else "shkiah"
+    day?.entries?.firstOrNull { it.key == key }?.time?.let { t ->
+        if (t.toLocalDate() == now.toLocalDate()) return now.isAfter(t)
     }
     val sunset = WeatherRepository.state.value?.sunset ?: return false
-    if (sunset.toLocalDate() != LocalDate.now()) return false
-    return LocalDateTime.now().isAfter(sunset)
+    if (sunset.toLocalDate() != now.toLocalDate()) return false
+    val t = if (s.hebChange == HebChange.TZEIS) sunset.plusMinutes(45) else sunset
+    return now.isAfter(t)
 }
 
 // ------------------------------------------------------------------ clock
@@ -232,9 +235,22 @@ private fun VBar() {
     Box(Modifier.padding(horizontal = 10.dp).width(1.dp).height(34.dp).background(Palette.Stroke))
 }
 
+private fun eventLine(day: LocalDate, ev: CustomEvent, use24h: Boolean): String {
+    val today = LocalDate.now()
+    val d = when (day) {
+        today -> ""
+        today.plusDays(1) -> "Tomorrow "
+        else -> day.format(DateTimeFormatter.ofPattern("EEE ", Locale.getDefault()))
+    }
+    val t = ev.start?.format(DateTimeFormatter.ofPattern(if (use24h) "HH:mm " else "h:mma ", Locale.US))?.lowercase() ?: ""
+    return d + t + ev.title
+}
+
 /**
- * Clock bar above or below the camera: time | date + Hebrew date (+ parsha / holiday) | zmanim
- * placed "next to the time" | small weather (if the weather card is hidden) | settings.
+ * Clock bar above or below the camera, left to right:
+ * time | date + Hebrew date (+ parsha / holiday) | your events in red | zmanim | weather | settings.
+ * Every part is its own column in one row, so nothing can draw over anything else; zmanim wrap to
+ * a second line when space runs out.
  */
 @Composable
 fun ClockBar(s: AppSettings, updateReady: Boolean, setupIncomplete: Boolean, onOpenSettings: () -> Unit) {
@@ -244,11 +260,12 @@ fun ClockBar(s: AppSettings, updateReady: Boolean, setupIncomplete: Boolean, onO
     val months by HebcalMonth.data.collectAsState()
     val zst by DailyZmanim.state.collectAsState()
     val minute = now / 60_000
-    val afterSunset = remember(minute, zst.day) { isAfterSunset(zst.day) }
-    val hebDate = remember(minute, afterSunset, s.hebrewDateHebrew) {
-        if (s.hebrewDateHebrew) HebrewDate.formatHebrew(now, afterSunset) else HebrewDate.format(now, afterSunset)
+    val rolled = remember(minute, zst.day, s.hebChange) { hebRolled(s, zst.day) }
+    val hebDate = remember(minute, rolled, s.hebrewDateHebrew, s.hebNightLabel) {
+        HebrewDate.clockText(now, rolled, s.hebrewDateHebrew, s.hebNightLabel)
     }
     val extras = remember(months, minute / 10, s.hebrewDateHebrew) { todayExtras(months, s.hebrewDateHebrew) }
+    val events = remember(minute, s.customEvents, s.eventsInClock) { EventStore.clockItems(s) }
     Row(
         Modifier
             .fillMaxWidth()
@@ -270,7 +287,7 @@ fun ClockBar(s: AppSettings, updateReady: Boolean, setupIncomplete: Boolean, onO
             }
         }
         VBar()
-        Column(Modifier.widthIn(max = 380.dp)) {
+        Column(Modifier.widthIn(max = 360.dp)) {
             Text(
                 SimpleDateFormat("EEEE, MMMM d", Locale.getDefault()).format(date),
                 color = Palette.Text, fontSize = 15.sp, lineHeight = 18.sp, maxLines = 1, overflow = TextOverflow.Ellipsis
@@ -284,6 +301,20 @@ fun ClockBar(s: AppSettings, updateReady: Boolean, setupIncomplete: Boolean, onO
                             maxLines = 1, overflow = TextOverflow.Ellipsis
                         )
                     }
+                }
+            }
+        }
+        if (events.isNotEmpty()) {
+            VBar()
+            // At most two lines, like the date block; the rest are counted, never drawn on top.
+            Column(Modifier.widthIn(max = 280.dp)) {
+                events.take(2).forEachIndexed { i, (day, ev) ->
+                    val more = if (i == 1 && events.size > 2) "  +${events.size - 2}" else ""
+                    Text(
+                        eventLine(day, ev, s.use24h) + more, color = Color(EventStore.RED), fontSize = 14.sp, lineHeight = 18.sp,
+                        fontWeight = if (day == LocalDate.now()) FontWeight.SemiBold else FontWeight.Normal,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis
+                    )
                 }
             }
         }
@@ -376,7 +407,7 @@ fun WeatherCard(s: AppSettings, modifier: Modifier) {
             Text("Weather", color = Palette.Text, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
             Text(
                 when {
-                    s.weatherLat == null -> "Pick your town in Settings \u2192 Weather & calendar."
+                    s.weatherLat == null -> "Pick your town in Settings \u2192 Weather."
                     error != null -> "Weather unavailable right now."
                     else -> "Loading weather\u2026"
                 },
@@ -539,7 +570,8 @@ fun MonthCalendarCard(s: AppSettings, compact: Boolean, modifier: Modifier) {
     val items = all[shown.toString()] ?: emptyList()
     val byDate = remember(items) { items.groupBy { it.date } }
     var eventDays by remember { mutableStateOf<Set<LocalDate>>(emptySet()) }
-    LaunchedEffect(shown, s.calendarIds, today) { eventDays = CalendarRepository.eventDays(context, shown, s.calendarIds) }
+    LaunchedEffect(shown, s.calendarIds, today, s.customEvents) { eventDays = CalendarRepository.eventDays(context, shown, s.calendarIds) }
+    val customDays = remember(shown, s.customEvents) { CalendarRepository.customDays(shown, s) }
     val cells = remember(shown) { buildCells(shown) }
     val hebrewHeader = remember(shown, s.hebrewDateHebrew) {
         if (s.hebrewDateHebrew) HebrewDate.monthRangeHebrew(shown) else HebrewDate.monthRange(shown)
@@ -586,6 +618,7 @@ fun MonthCalendarCard(s: AppSettings, compact: Boolean, modifier: Modifier) {
                             today = today,
                             holidays = if (cell != null) byDate[cell.date] else null,
                             hasEvent = cell != null && cell.date in eventDays,
+                            hasCustom = cell != null && cell.date in customDays,
                             hebrewLetters = s.hebrewLetters,
                             modifier = Modifier.weight(1f).fillMaxHeight()
                         )
@@ -615,6 +648,7 @@ private fun DayCell(
     today: LocalDate,
     holidays: List<HolidayItem>?,
     hasEvent: Boolean,
+    hasCustom: Boolean,
     hebrewLetters: Boolean,
     modifier: Modifier,
 ) {
@@ -661,6 +695,7 @@ private fun DayCell(
                     if (holiday) Dot(Palette.Accent2)
                     if (roshChodesh) Dot(Palette.Accent)
                     if (hasEvent) Dot(Palette.Good)
+                    if (hasCustom) Dot(Color(EventStore.RED))
                 }
             }
         }
@@ -703,7 +738,7 @@ private fun HolidayList(items: List<HolidayItem>, today: LocalDate, s: AppSettin
     }
 }
 
-// ------------------------------------------------------------------ agenda, Shabbos times
+// ------------------------------------------------------------------ agenda
 
 @Composable
 fun AgendaCard(compact: Boolean, modifier: Modifier) {
@@ -712,12 +747,11 @@ fun AgendaCard(compact: Boolean, modifier: Modifier) {
     PanelCard(modifier, padding = 12.dp) {
         Text("Coming up", color = Palette.Text, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
         Spacer(Modifier.height(4.dp))
-        if (!CalendarRepository.hasPermission(context)) {
-            Text("Allow calendar access in Settings \u2192 Weather & calendar.", color = Palette.TextDim, fontSize = 13.sp)
-            return@PanelCard
-        }
         if (events.isEmpty()) {
-            Text("Nothing scheduled.", color = Palette.TextDim, fontSize = 13.sp)
+            Text(
+                if (CalendarRepository.hasPermission(context)) "Nothing scheduled." else "Nothing added. Tablet calendar: allow access in Settings \u2192 Calendar & events.",
+                color = Palette.TextDim, fontSize = 13.sp
+            )
             return@PanelCard
         }
         Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
@@ -764,36 +798,14 @@ private fun EventRow(ev: CalEvent) {
         )
         Spacer(Modifier.width(10.dp))
         Column(Modifier.weight(1f)) {
-            Text(ev.title, color = Palette.Text, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(
+                ev.title, color = if (ev.customId.isNotEmpty()) Color(EventStore.RED) else Palette.Text,
+                fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis
+            )
             Text(
                 if (ev.allDay) "All day" else SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date(ev.begin)),
                 color = Palette.TextDim, fontSize = 12.sp
             )
-        }
-    }
-}
-
-@Composable
-fun ShabbosCard(compact: Boolean, modifier: Modifier) {
-    val items by ZmanimRepository.items.collectAsState()
-    PanelCard(modifier, padding = 12.dp) {
-        Text("Shabbos & Yom Tov", color = Palette.Text, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-        Spacer(Modifier.height(4.dp))
-        if (items.isEmpty()) {
-            Text("Times appear once a location is set.", color = Palette.TextDim, fontSize = 13.sp)
-        }
-        Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
-            items.take(if (compact) 5 else 8).forEach { z ->
-                Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text(
-                        z.label, color = if (z.highlight) Palette.Text else Palette.TextDim, fontSize = 14.sp,
-                        modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis
-                    )
-                    if (z.value.isNotBlank()) {
-                        Text(z.value, color = if (z.highlight) Palette.Accent else Palette.TextDim, fontSize = 14.sp)
-                    }
-                }
-            }
         }
     }
 }
