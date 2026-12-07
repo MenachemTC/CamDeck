@@ -8,6 +8,7 @@ import java.net.HttpURLConnection
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.URL
+import java.net.URLEncoder
 
 object NetUtil {
     data class Endpoint(val host: String, val port: Int)
@@ -83,6 +84,33 @@ object NetUtil {
         c.readTimeout = 15_000
         c.setRequestProperty("User-Agent", "CamDeck/1.0 (personal home display)")
         try {
+            val code = c.responseCode
+            if (code !in 200..299) throw IOException("HTTP $code")
+            c.inputStream.bufferedReader().use { it.readText() }
+        } finally {
+            c.disconnect()
+        }
+    }
+
+    /**
+     * POST an application/x-www-form-urlencoded body and return the response text.
+     * Used for MyZmanim, which only accepts its credentials in the request body.
+     */
+    suspend fun httpPostForm(url: String, fields: Map<String, String>): String = withContext(Dispatchers.IO) {
+        val body = fields.entries.joinToString("&") { (k, v) ->
+            URLEncoder.encode(k, "UTF-8") + "=" + URLEncoder.encode(v, "UTF-8")
+        }.toByteArray(Charsets.UTF_8)
+        val c = URL(url).openConnection() as HttpURLConnection
+        c.connectTimeout = 10_000
+        c.readTimeout = 20_000
+        c.requestMethod = "POST"
+        c.doOutput = true
+        c.setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
+        c.setRequestProperty("Accept", "application/json")
+        c.setRequestProperty("User-Agent", "CamDeck/1.0 (personal home display)")
+        c.setFixedLengthStreamingMode(body.size)
+        try {
+            c.outputStream.use { it.write(body) }
             val code = c.responseCode
             if (code !in 200..299) throw IOException("HTTP $code")
             c.inputStream.bufferedReader().use { it.readText() }

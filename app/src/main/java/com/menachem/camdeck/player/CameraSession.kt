@@ -3,6 +3,7 @@ package com.menachem.camdeck.player
 import android.content.Context
 import android.os.SystemClock
 import com.menachem.camdeck.data.CameraConfig
+import com.menachem.camdeck.data.DecoderMode
 import com.menachem.camdeck.data.PlayerEngine
 import com.menachem.camdeck.util.EventLog
 import com.menachem.camdeck.util.NetUtil
@@ -29,12 +30,37 @@ data class StreamStatus(
 )
 
 /**
+ * Whether the picture on screen is current. Separate from [StreamStatus] because a stream can be
+ * "playing" (connected, bytes arriving) while the picture is frozen.
+ */
+data class VideoHealth(
+    /** True only while new pictures are reaching the screen. The only time the UI may say LIVE. */
+    val live: Boolean = false,
+    /** True once at least one picture has been shown in this connection attempt. */
+    val hadFrame: Boolean = false,
+    /** Seconds since the last new picture (0 while live). */
+    val frozenSec: Int = 0,
+    /** Wall-clock time (System.currentTimeMillis) of the last new picture, 0 if none yet. */
+    val lastFrameWallMs: Long = 0L,
+    /** True when network data is still arriving while the picture is stuck (decoder/renderer problem). */
+    val dataStillFlowing: Boolean = false,
+    /** True after the session switched this camera to software decoding because of repeated freezes. */
+    val softwareFallback: Boolean = false,
+)
+
+/**
  * Keeps one camera stream alive. This is the Android version of stream_monitor.sh:
  *  - waits quietly while the network is down instead of restarting the player in a loop
  *  - checks the server port is reachable before opening the stream
- *  - watches a progress counter and restarts when no new data arrives (stall detection)
+ *  - watches the count of pictures actually shown (not just bytes received) and restarts when the
+ *    picture stops changing (stall detection)
+ *  - reports LIVE only while pictures are fresh, so a frozen picture is never presented as live
+ *  - switches to software decoding when the hardware decoder keeps freezing while data still arrives
  *  - backs off 2s, 4s, 8s, 16s, 30s between attempts and resets after a stable stream
  *  - plays rtsps:// links as rtsp:// when the camera's auto-convert option is on
+ *
+ * Threading: every field here is only touched on the main thread. Player callbacks are re-posted to
+ * the main thread, and the players move their own blocking work off it.
  */
 class CameraSession(
     context: Context,
@@ -42,6 +68,7 @@ class CameraSession(
     rawUrl: String,
     private val stallTimeoutMs: Long,
     private val periodicRestartMs: Long,
+    private val freezeWarnMs: Long = 3_000L,
 ) : StreamPlayer.Listener {
 
     private val url: String = NetUtil.effectiveUrl(rawUrl, camera.autoRtsp)
@@ -54,19 +81,38 @@ class CameraSession(
     private val _status = MutableStateFlow(StreamStatus())
     val status: StateFlow<StreamStatus> = _status
 
+    private val _health = MutableStateFlow(VideoHealth())
+    val health: StateFlow<VideoHealth> = _health
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val tag = "Cam:${camera.name}"
     private var running = false
     private var released = false
     private var retryJob: Job? = null
     private var watchdogJob: Job? = null
+    private var freshnessJob: Job? = null
     private var networkJob: Job? = null
     private var attempts = 0
     private var reconnects = 0
-    private var lastMarker = Long.MIN_VALUE
-    private var lastProgressAt = 0L
     private var connectStartedAt = 0L
     private var playingSince = 0L
+
+    /** True between player.play() and the next stop/retry. Player callbacks outside this window are stale. */
+    private var awaitingPlayer = false
+
+    // Picture freshness (main thread only)
+    private var lastFrames = Long.MIN_VALUE
+    private var lastFrameAt = 0L          // elapsedRealtime of the last new picture
+    private var lastFrameWall = 0L
+    private var frameCounterWorks = false // set once the engine reports a real picture count
+    private var lastMarker = Long.MIN_VALUE
+    private var lastMarkerAt = 0L
+    private var lastBytes = Long.MIN_VALUE
+    private var lastBytesAt = 0L
+
+    // Hardware decoder fallback
+    private var hwDecode = camera.decoder != DecoderMode.SOFTWARE
+    private var decoderFreezes = 0
 
     init {
         player.listener = this
@@ -79,6 +125,10 @@ class CameraSession(
 
     private fun setStatus(state: StreamState, message: String) {
         _status.value = StreamStatus(state, message, reconnects)
+        if (state != StreamState.PLAYING) {
+            val h = _health.value
+            if (h.live) _health.value = h.copy(live = false)
+        }
     }
 
     fun start() {
@@ -88,17 +138,21 @@ class CameraSession(
         EventLog.log(tag, "Starting ${camera.engine} stream ${NetUtil.redact(url)}")
         connect()
         watchdogJob = scope.launch { watchdog() }
+        freshnessJob = scope.launch { freshnessLoop() }
         networkJob = scope.launch { NetworkMonitor.online.collect { onNetwork(it) } }
     }
 
     fun stop() {
         if (!running) return
         running = false
+        awaitingPlayer = false
         retryJob?.cancel()
         watchdogJob?.cancel()
+        freshnessJob?.cancel()
         networkJob?.cancel()
         player.stop()
         setStatus(StreamState.IDLE, "")
+        _health.value = VideoHealth(softwareFallback = !hwDecode && camera.decoder == DecoderMode.AUTO)
     }
 
     fun release() {
@@ -109,8 +163,22 @@ class CameraSession(
         player.release()
     }
 
+    private fun resetFreshness() {
+        lastFrames = Long.MIN_VALUE
+        lastFrameAt = 0L
+        lastMarker = Long.MIN_VALUE
+        lastMarkerAt = now()
+        lastBytes = Long.MIN_VALUE
+        lastBytesAt = now()
+        _health.value = VideoHealth(
+            lastFrameWallMs = lastFrameWall,
+            softwareFallback = !hwDecode && camera.decoder == DecoderMode.AUTO,
+        )
+    }
+
     private fun connect() {
         retryJob?.cancel()
+        awaitingPlayer = false
         retryJob = scope.launch {
             connectStartedAt = now()
             playingSince = 0L
@@ -127,15 +195,16 @@ class CameraSession(
                 return@launch
             }
             connectStartedAt = now()
-            lastProgressAt = now()
-            lastMarker = Long.MIN_VALUE
-            player.play(url)
+            resetFreshness()
+            awaitingPlayer = true
+            player.play(url, hwDecode)
         }
     }
 
     private fun scheduleRetry(reason: String) {
         if (!running) return
         retryJob?.cancel()
+        awaitingPlayer = false
         player.stop()
         if (!NetworkMonitor.online.value) {
             EventLog.log(tag, "$reason; network is down, waiting")
@@ -153,24 +222,80 @@ class CameraSession(
         }
     }
 
-    private suspend fun watchdog() {
+    /**
+     * Twice a second: is a new picture on screen? Drives the LIVE / NOT LIVE indicator.
+     * Uses the engine's count of displayed pictures. Engines that can't report it fall back to the
+     * older "anything changed" marker, so the indicator never gets stuck on NOT LIVE because of a
+     * missing counter.
+     */
+    private suspend fun freshnessLoop() {
         while (scope.isActive) {
-            delay(3_000)
+            delay(500)
             if (!running) continue
             val t = now()
+            val frames = player.framesRendered()
+            if (frames > 0) frameCounterWorks = true
+            val bytes = player.bytesReceived()
+            if (bytes >= 0 && bytes != lastBytes) {
+                lastBytes = bytes
+                lastBytesAt = t
+            }
             val marker = player.progressMarker()
             if (marker != lastMarker) {
                 lastMarker = marker
-                lastProgressAt = t
+                lastMarkerAt = t
             }
+            val newPicture = if (frameCounterWorks) {
+                frames > 0 && frames != lastFrames
+            } else {
+                marker != Long.MIN_VALUE && lastMarkerAt == t && _status.value.state == StreamState.PLAYING
+            }
+            if (frameCounterWorks && frames >= 0) lastFrames = frames
+            if (newPicture && _status.value.state == StreamState.PLAYING) {
+                lastFrameAt = t
+                lastFrameWall = System.currentTimeMillis()
+            }
+            publishHealth(t)
+        }
+    }
+
+    private fun publishHealth(t: Long) {
+        val playing = _status.value.state == StreamState.PLAYING
+        val hadFrame = lastFrameAt > 0
+        val age = if (hadFrame) t - lastFrameAt else 0L
+        val live = playing && hadFrame && age < freezeWarnMs
+        val flowing = lastBytes != Long.MIN_VALUE && t - lastBytesAt < 3_000
+        val next = VideoHealth(
+            live = live,
+            hadFrame = hadFrame,
+            frozenSec = if (live || !hadFrame) 0 else (age / 1000).toInt(),
+            lastFrameWallMs = lastFrameWall,
+            dataStillFlowing = !live && flowing,
+            softwareFallback = !hwDecode && camera.decoder == DecoderMode.AUTO,
+        )
+        if (next != _health.value) _health.value = next
+    }
+
+    private suspend fun watchdog() {
+        while (scope.isActive) {
+            delay(2_000)
+            if (!running) continue
+            val t = now()
             when (_status.value.state) {
                 StreamState.PLAYING -> {
                     if (playingSince > 0 && t - playingSince > 30_000 && attempts != 0) attempts = 0
-                    if (t - lastProgressAt > stallTimeoutMs) {
-                        scheduleRetry("No new video for ${(t - lastProgressAt) / 1000}s")
+                    val noPictureYet = lastFrameAt == 0L
+                    val since = if (noPictureYet) playingSince else lastFrameAt
+                    if (since > 0 && t - since > stallTimeoutMs) {
+                        val flowing = lastBytes != Long.MIN_VALUE && t - lastBytesAt < 3_000
+                        val what = if (noPictureYet) "No picture" else "Picture frozen"
+                        val detail = if (flowing) " while data was still arriving" else ""
+                        noteFreeze(flowing)
+                        scheduleRetry("$what for ${(t - since) / 1000}s$detail")
                     } else if (periodicRestartMs > 0 && playingSince > 0 && t - playingSince > periodicRestartMs) {
                         EventLog.log(tag, "Scheduled refresh")
                         attempts = 0
+                        awaitingPlayer = false
                         player.stop()
                         connect()
                     }
@@ -185,6 +310,19 @@ class CameraSession(
         }
     }
 
+    /**
+     * Data arriving but no pictures twice in a row usually means the hardware decoder gave up
+     * (common with corrupted keyframes over Wi-Fi). In Auto mode switch to software decoding.
+     */
+    private fun noteFreeze(dataFlowing: Boolean) {
+        if (!dataFlowing || camera.decoder != DecoderMode.AUTO || !hwDecode) return
+        decoderFreezes++
+        if (decoderFreezes >= 2) {
+            hwDecode = false
+            EventLog.log(tag, "Picture froze $decoderFreezes times while data kept arriving; switching to software decoding")
+        }
+    }
+
     private fun onNetwork(online: Boolean) {
         if (!running) return
         val state = _status.value.state
@@ -194,32 +332,40 @@ class CameraSession(
             connect()
         } else if (!online && state != StreamState.PLAYING) {
             retryJob?.cancel()
+            awaitingPlayer = false
             player.stop()
             setStatus(StreamState.OFFLINE, "Network is down. Waiting for Wi-Fi…")
         }
+        // While PLAYING, a network drop shows up as a frozen picture (NOT LIVE) within seconds and
+        // the watchdog reconnects after the stall timeout.
     }
 
-    // ---- player callbacks (re-posted to the main thread) ----
+    // ---- player callbacks (re-posted to the main thread, ignored when stale) ----
 
     override fun onPlaying() {
         scope.launch {
-            if (!running) return@launch
-            playingSince = now()
-            lastProgressAt = now()
+            if (!running || !awaitingPlayer) return@launch
+            if (playingSince == 0L) playingSince = now()
             if (_status.value.state != StreamState.PLAYING) EventLog.log(tag, "Playing")
             setStatus(StreamState.PLAYING, "")
         }
     }
 
     override fun onFirstFrame() {
-        scope.launch { lastProgressAt = now() }
+        scope.launch {
+            if (!running || !awaitingPlayer) return@launch
+            if (!frameCounterWorks && _status.value.state == StreamState.PLAYING) {
+                lastFrameAt = now()
+                lastFrameWall = System.currentTimeMillis()
+            }
+        }
     }
 
     override fun onError(message: String) {
-        scope.launch { if (running) scheduleRetry(message) }
+        scope.launch { if (running && awaitingPlayer) scheduleRetry(message) }
     }
 
     override fun onEnded() {
-        scope.launch { if (running) scheduleRetry("Stream ended") }
+        scope.launch { if (running && awaitingPlayer) scheduleRetry("Stream ended") }
     }
 }

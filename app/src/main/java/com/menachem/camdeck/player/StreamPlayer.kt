@@ -7,15 +7,33 @@ interface StreamPlayer {
     val view: View
     var listener: Listener?
 
-    fun play(url: String)
+    /**
+     * Starts [url]. [hwDecode] picks the hardware (MediaCodec) decoder when true, the software
+     * decoder when false. Must be called on the main thread; heavy work is moved off it by the engine.
+     */
+    fun play(url: String, hwDecode: Boolean = true)
+
+    /** Stops playback. Never blocks the main thread. */
     fun stop()
+
+    /** Frees everything. Never blocks the main thread. The player can't be used afterwards. */
     fun release()
 
     /**
-     * A number that changes whenever new data or frames arrive. The watchdog compares it between
-     * checks, like the Pi script compared bytes_received.
+     * A number that changes whenever new network data, decoded frames or rendered frames arrive.
+     * Used only as a fallback when [framesRendered] isn't available.
      */
     fun progressMarker(): Long
+
+    /**
+     * How many pictures have actually been put on screen since the last [play], or -1 when the
+     * engine can't tell. This is what decides whether the picture is LIVE: network bytes can keep
+     * arriving while the decoder or renderer is stuck and the picture is frozen.
+     */
+    fun framesRendered(): Long
+
+    /** Bytes received since the last [play], or -1 when unknown. Separates "network stalled" from "decoder stuck". */
+    fun bytesReceived(): Long
 
     interface Listener {
         fun onPlaying()
