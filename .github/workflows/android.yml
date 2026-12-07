@@ -1,0 +1,88 @@
+name: Android APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-36 build-tools;36.0.0'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.14.3'
+
+      - name: Restore (or create once) the signing key
+        env:
+          SIGNING_KEY_B64: ${{ secrets.CAMDECK_KEYSTORE_B64 }}
+        run: |
+          mkdir -p keystore
+          if [ -n "$SIGNING_KEY_B64" ]; then
+            echo "$SIGNING_KEY_B64" | base64 -d > keystore/camdeck.jks
+          elif [ -f keystore/camdeck.jks.b64 ]; then
+            base64 -d keystore/camdeck.jks.b64 > keystore/camdeck.jks
+          else
+            keytool -genkeypair -keystore keystore/camdeck.jks -storetype PKCS12 -alias camdeck \
+              -keyalg RSA -keysize 2048 -validity 36500 \
+              -storepass camdeck-kiosk -keypass camdeck-kiosk -dname "CN=CamDeck, O=Personal"
+            base64 -w 76 keystore/camdeck.jks > keystore/camdeck.jks.b64
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add keystore/camdeck.jks.b64
+            git commit -m "Add CamDeck signing key [skip ci]"
+            git push
+          fi
+
+      - name: Build release APK
+        env:
+          VERSION_CODE: ${{ github.run_number }}
+          VERSION_NAME: 1.0.${{ github.run_number }}
+        run: |
+          set -o pipefail
+          gradle --no-daemon :app:assembleRelease 2>&1 | tee build.log
+          cp app/build/outputs/apk/release/app-release.apk "CamDeck-1.0.${{ github.run_number }}.apk"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CamDeck-1.0.${{ github.run_number }}
+          path: CamDeck-*.apk
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v1.0.${{ github.run_number }}" CamDeck-*.apk \
+            --target "${{ github.sha }}" \
+            --title "CamDeck 1.0.${{ github.run_number }}" \
+            --notes "Automated build from commit ${{ github.sha }}."
+
+      - name: Show build errors at the top of the run page
+        if: failure()
+        run: |
+          touch build.log
+          {
+            echo "## Build failed"
+            echo '```'
+            grep -E "^e: |error:|ERROR:|What went wrong|Could not (find|resolve)|> " build.log | grep -v "^\s*at " | head -n 80 || true
+            echo '```'
+            echo '```'
+            sed -n '/What went wrong/,/Try:/p' build.log | head -n 60 || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
