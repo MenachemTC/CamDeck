@@ -34,14 +34,17 @@ data class StreamStatus(
  *  - checks the server port is reachable before opening the stream
  *  - watches a progress counter and restarts when no new data arrives (stall detection)
  *  - backs off 2s, 4s, 8s, 16s, 30s between attempts and resets after a stable stream
+ *  - plays rtsps:// links as rtsp:// when the camera's auto-convert option is on
  */
 class CameraSession(
     context: Context,
     val camera: CameraConfig,
-    private val url: String,
+    rawUrl: String,
     private val stallTimeoutMs: Long,
     private val periodicRestartMs: Long,
 ) : StreamPlayer.Listener {
+
+    private val url: String = NetUtil.effectiveUrl(rawUrl, camera.autoRtsp)
 
     val player: StreamPlayer = when (camera.engine) {
         PlayerEngine.VLC -> VlcStreamPlayer(context, camera)
@@ -67,6 +70,9 @@ class CameraSession(
 
     init {
         player.listener = this
+        if (url != rawUrl.trim()) {
+            EventLog.log(tag, "Converted ${NetUtil.redact(rawUrl)} to ${NetUtil.redact(url)}")
+        }
     }
 
     private fun now() = SystemClock.elapsedRealtime()

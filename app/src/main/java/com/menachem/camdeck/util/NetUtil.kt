@@ -47,15 +47,35 @@ object NetUtil {
         }
     }
 
+    fun isRtsps(url: String): Boolean = url.trim().startsWith("rtsps://", ignoreCase = true)
+
     /**
-     * UniFi Protect shows "rtsps://host:7441/TOKEN?enableSrtp". The plain RTSP version of the
-     * same stream is "rtsp://host:7447/TOKEN", which every player handles.
+     * Turns an encrypted RTSPS link into the plain RTSP link for the same stream.
+     *  - UniFi Protect shows rtsps://HOST:7441/TOKEN?enableSrtp; the plain stream is rtsp://HOST:7447/TOKEN.
+     *  - Port 7441 becomes 7447. Any other explicit port is kept. With no port, the rtsp default (554) applies.
+     *  - The enableSrtp parameter is removed; other query parameters are kept.
+     * Returns null when the link is not rtsps://.
      */
-    fun unifiRtspsToRtsp(url: String): String? {
+    fun rtspsToRtsp(url: String): String? {
         val t = url.trim()
-        if (!t.startsWith("rtsps://", ignoreCase = true)) return null
-        return "rtsp://" + t.substring(8).replace(":7441/", ":7447/").substringBefore("?")
+        if (!isRtsps(t)) return null
+        var rest = t.substring("rtsps://".length)
+        var query = ""
+        val q = rest.indexOf('?')
+        if (q >= 0) {
+            query = rest.substring(q + 1)
+            rest = rest.substring(0, q)
+        }
+        rest = rest.replaceFirst(Regex(":7441(?=/|$)"), ":7447")
+        val kept = query.split('&').filter { p ->
+            p.isNotBlank() && !p.substringBefore('=').equals("enableSrtp", ignoreCase = true)
+        }
+        return "rtsp://" + rest + if (kept.isEmpty()) "" else "?" + kept.joinToString("&")
     }
+
+    /** The URL a camera will actually play, after optional rtsps -> rtsp conversion. */
+    fun effectiveUrl(url: String, autoConvert: Boolean): String =
+        if (autoConvert) rtspsToRtsp(url) ?: url.trim() else url.trim()
 
     suspend fun httpGet(url: String): String = withContext(Dispatchers.IO) {
         val c = URL(url).openConnection() as HttpURLConnection

@@ -36,11 +36,13 @@ data class CameraConfig(
     val scale: ScaleMode = ScaleMode.FIT,
     val audio: Boolean = false,
     val enabled: Boolean = true,
+    val autoRtsp: Boolean = true,     // play rtsps:// links as rtsp:// (UniFi 7441 -> 7447)
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("id", id).put("name", name).put("url", url).put("subUrl", subUrl)
         .put("engine", engine.name).put("tcp", tcp).put("latencyMs", latencyMs)
         .put("scale", scale.name).put("audio", audio).put("enabled", enabled)
+        .put("autoRtsp", autoRtsp)
 
     companion object {
         fun fromJson(o: JSONObject): CameraConfig {
@@ -56,6 +58,7 @@ data class CameraConfig(
                 scale = enumOr(o.optString("scale"), d.scale),
                 audio = o.optBoolean("audio", d.audio),
                 enabled = o.optBoolean("enabled", d.enabled),
+                autoRtsp = o.optBoolean("autoRtsp", d.autoRtsp),
             )
         }
     }
