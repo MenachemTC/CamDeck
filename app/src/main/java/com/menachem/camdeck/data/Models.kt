@@ -11,9 +11,23 @@ enum class PlayerEngine(val label: String) {
 
 enum class ScaleMode(val label: String) { FIT("Fit whole image"), FILL("Fill & crop") }
 
-enum class LayoutMode(val label: String) { SIDE_PANEL("Camera + info panel"), FULLSCREEN("Camera only") }
+enum class LayoutMode(val label: String) { SIDE_PANEL("Camera + cards"), FULLSCREEN("Camera only") }
 
 enum class PanelSide(val label: String) { RIGHT("Right"), LEFT("Left") }
+
+/** Where a card (weather, calendar, widget...) is shown. */
+enum class Placement(val label: String) {
+    SIDE("Side panel"),
+    TOP("Above camera"),
+    BOTTOM("Below camera"),
+    OFF("Hidden")
+}
+
+enum class ClockPlacement(val label: String) {
+    TOP("Above camera"),
+    BOTTOM("Below camera"),
+    OFF("Hidden")
+}
 
 enum class OrientationMode(val label: String) {
     LANDSCAPE("Landscape (auto-flip)"),
@@ -23,7 +37,7 @@ enum class OrientationMode(val label: String) {
 }
 
 internal inline fun <reified T : Enum<T>> enumOr(name: String?, default: T): T =
-    try { if (name == null) default else enumValueOf<T>(name) } catch (_: Exception) { default }
+    try { if (name.isNullOrBlank()) default else enumValueOf<T>(name) } catch (_: Exception) { default }
 
 data class CameraConfig(
     val id: String = UUID.randomUUID().toString(),
@@ -64,7 +78,7 @@ data class CameraConfig(
     }
 }
 
-data class WidgetSlot(val id: Int, val heightDp: Int)
+data class WidgetSlot(val id: Int, val heightDp: Int, val placement: Placement = Placement.SIDE)
 
 data class AppSettings(
     val cameras: List<CameraConfig> = emptyList(),
@@ -74,12 +88,14 @@ data class AppSettings(
 
     val layout: LayoutMode = LayoutMode.SIDE_PANEL,
     val panelSide: PanelSide = PanelSide.RIGHT,
-    val panelWidthPct: Int = 30,
+    val panelWidthPct: Int = 32,
+    val stripHeightDp: Int = 200,        // height of cards placed above/below the camera
     val orientation: OrientationMode = OrientationMode.LANDSCAPE,
-    val showClock: Boolean = true,
+
+    val clockPlacement: ClockPlacement = ClockPlacement.TOP,
     val use24h: Boolean = false,
     val showSeconds: Boolean = false,
-    val showHebrewDate: Boolean = false,
+    val showHebrewDate: Boolean = true,
 
     val nightDim: Boolean = false,
     val nightStartHour: Int = 23,
@@ -87,27 +103,34 @@ data class AppSettings(
     val nightBrightnessPct: Int = 5,
     val dayBrightnessPct: Int = 0,      // 0 = follow system brightness
 
-    val showWeather: Boolean = true,
-    val weatherPlace: String = "",
-    val weatherLat: Double? = null,
-    val weatherLon: Double? = null,
+    val weatherPlacement: Placement = Placement.SIDE,
+    val weatherPlace: String = "Brooklyn, New York, United States",
+    val weatherLat: Double? = 40.6782,
+    val weatherLon: Double? = -73.9442,
     val fahrenheit: Boolean = true,
 
-    val showCalendar: Boolean = false,
+    val monthPlacement: Placement = Placement.SIDE,
+    val hebrewLetters: Boolean = true,   // Hebrew day numbers as letters
+
+    val agendaPlacement: Placement = Placement.OFF,
     val calendarIds: Set<Long> = emptySet(),   // empty = all visible calendars
     val calendarDays: Int = 7,
 
-    val showZmanim: Boolean = false,
+    val zmanimPlacement: Placement = Placement.OFF,
     val candleMinutes: Int = 18,
 
-    val showWidgets: Boolean = true,
     val widgets: List<WidgetSlot> = emptyList(),
+    val widgetsInteractive: Boolean = false,   // locked: widgets are display-only
 
     val pin: String = "",
     val startOnBoot: Boolean = true,
     val autoReturn: Boolean = true,
     val autoReturnSeconds: Int = 30,
     val autoLockTask: Boolean = true,
+
+    val updateRepo: String = "MenachemTC/CamDeck",
+    val updateToken: String = "",
+    val autoUpdate: Boolean = false,
 ) {
     fun toJson(): JSONObject {
         val o = JSONObject()
@@ -115,24 +138,29 @@ data class AppSettings(
         o.put("stallTimeoutSec", stallTimeoutSec).put("periodicRestartHours", periodicRestartHours)
         o.put("showCameraLabels", showCameraLabels)
         o.put("layout", layout.name).put("panelSide", panelSide.name).put("panelWidthPct", panelWidthPct)
-        o.put("orientation", orientation.name).put("showClock", showClock).put("use24h", use24h)
+        o.put("stripHeightDp", stripHeightDp).put("orientation", orientation.name)
+        o.put("clockPlacement", clockPlacement.name).put("use24h", use24h)
         o.put("showSeconds", showSeconds).put("showHebrewDate", showHebrewDate)
         o.put("nightDim", nightDim).put("nightStartHour", nightStartHour).put("nightEndHour", nightEndHour)
         o.put("nightBrightnessPct", nightBrightnessPct).put("dayBrightnessPct", dayBrightnessPct)
-        o.put("showWeather", showWeather).put("weatherPlace", weatherPlace)
+        o.put("weatherPlacement", weatherPlacement.name).put("weatherPlace", weatherPlace)
         weatherLat?.let { o.put("weatherLat", it) }
         weatherLon?.let { o.put("weatherLon", it) }
         o.put("fahrenheit", fahrenheit)
-        o.put("showCalendar", showCalendar)
+        o.put("monthPlacement", monthPlacement.name).put("hebrewLetters", hebrewLetters)
+        o.put("agendaPlacement", agendaPlacement.name)
         o.put("calendarIds", JSONArray().also { a -> calendarIds.forEach { a.put(it) } })
         o.put("calendarDays", calendarDays)
-        o.put("showZmanim", showZmanim).put("candleMinutes", candleMinutes)
-        o.put("showWidgets", showWidgets)
+        o.put("zmanimPlacement", zmanimPlacement.name).put("candleMinutes", candleMinutes)
         o.put("widgets", JSONArray().also { a ->
-            widgets.forEach { a.put(JSONObject().put("id", it.id).put("heightDp", it.heightDp)) }
+            widgets.forEach {
+                a.put(JSONObject().put("id", it.id).put("heightDp", it.heightDp).put("placement", it.placement.name))
+            }
         })
+        o.put("widgetsInteractive", widgetsInteractive)
         o.put("pin", pin).put("startOnBoot", startOnBoot).put("autoReturn", autoReturn)
         o.put("autoReturnSeconds", autoReturnSeconds).put("autoLockTask", autoLockTask)
+        o.put("updateRepo", updateRepo).put("updateToken", updateToken).put("autoUpdate", autoUpdate)
         return o
     }
 
@@ -148,7 +176,11 @@ data class AppSettings(
             val widgets = mutableListOf<WidgetSlot>()
             o.optJSONArray("widgets")?.let { a ->
                 for (i in 0 until a.length()) a.optJSONObject(i)?.let {
-                    widgets += WidgetSlot(it.optInt("id"), it.optInt("heightDp", 160))
+                    widgets += WidgetSlot(
+                        it.optInt("id"),
+                        it.optInt("heightDp", 160),
+                        enumOr(it.optString("placement"), Placement.SIDE)
+                    )
                 }
             }
             return AppSettings(
@@ -159,8 +191,9 @@ data class AppSettings(
                 layout = enumOr(o.optString("layout"), d.layout),
                 panelSide = enumOr(o.optString("panelSide"), d.panelSide),
                 panelWidthPct = o.optInt("panelWidthPct", d.panelWidthPct),
+                stripHeightDp = o.optInt("stripHeightDp", d.stripHeightDp),
                 orientation = enumOr(o.optString("orientation"), d.orientation),
-                showClock = o.optBoolean("showClock", d.showClock),
+                clockPlacement = enumOr(o.optString("clockPlacement"), d.clockPlacement),
                 use24h = o.optBoolean("use24h", d.use24h),
                 showSeconds = o.optBoolean("showSeconds", d.showSeconds),
                 showHebrewDate = o.optBoolean("showHebrewDate", d.showHebrewDate),
@@ -169,23 +202,28 @@ data class AppSettings(
                 nightEndHour = o.optInt("nightEndHour", d.nightEndHour),
                 nightBrightnessPct = o.optInt("nightBrightnessPct", d.nightBrightnessPct),
                 dayBrightnessPct = o.optInt("dayBrightnessPct", d.dayBrightnessPct),
-                showWeather = o.optBoolean("showWeather", d.showWeather),
-                weatherPlace = o.optString("weatherPlace", d.weatherPlace),
-                weatherLat = if (o.has("weatherLat")) o.optDouble("weatherLat") else null,
-                weatherLon = if (o.has("weatherLon")) o.optDouble("weatherLon") else null,
+                weatherPlacement = enumOr(o.optString("weatherPlacement"), d.weatherPlacement),
+                weatherPlace = o.optString("weatherPlace", "").ifBlank { d.weatherPlace },
+                weatherLat = if (o.has("weatherLat")) o.optDouble("weatherLat") else d.weatherLat,
+                weatherLon = if (o.has("weatherLon")) o.optDouble("weatherLon") else d.weatherLon,
                 fahrenheit = o.optBoolean("fahrenheit", d.fahrenheit),
-                showCalendar = o.optBoolean("showCalendar", d.showCalendar),
+                monthPlacement = enumOr(o.optString("monthPlacement"), d.monthPlacement),
+                hebrewLetters = o.optBoolean("hebrewLetters", d.hebrewLetters),
+                agendaPlacement = enumOr(o.optString("agendaPlacement"), d.agendaPlacement),
                 calendarIds = calIds,
                 calendarDays = o.optInt("calendarDays", d.calendarDays),
-                showZmanim = o.optBoolean("showZmanim", d.showZmanim),
+                zmanimPlacement = enumOr(o.optString("zmanimPlacement"), d.zmanimPlacement),
                 candleMinutes = o.optInt("candleMinutes", d.candleMinutes),
-                showWidgets = o.optBoolean("showWidgets", d.showWidgets),
                 widgets = widgets,
+                widgetsInteractive = o.optBoolean("widgetsInteractive", d.widgetsInteractive),
                 pin = o.optString("pin", d.pin),
                 startOnBoot = o.optBoolean("startOnBoot", d.startOnBoot),
                 autoReturn = o.optBoolean("autoReturn", d.autoReturn),
                 autoReturnSeconds = o.optInt("autoReturnSeconds", d.autoReturnSeconds),
                 autoLockTask = o.optBoolean("autoLockTask", d.autoLockTask),
+                updateRepo = o.optString("updateRepo", "").ifBlank { d.updateRepo },
+                updateToken = o.optString("updateToken", d.updateToken),
+                autoUpdate = o.optBoolean("autoUpdate", d.autoUpdate),
             )
         }
     }

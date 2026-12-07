@@ -2,6 +2,7 @@ package com.menachem.camdeck.info
 
 import android.icu.util.HebrewCalendar
 import com.menachem.camdeck.data.AppSettings
+import com.menachem.camdeck.data.Prefs
 import com.menachem.camdeck.util.EventLog
 import com.menachem.camdeck.util.NetUtil
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -9,19 +10,23 @@ import kotlinx.coroutines.flow.StateFlow
 import org.json.JSONObject
 import java.time.LocalDate
 import java.time.OffsetDateTime
+import java.time.YearMonth
+import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.TimeZone
 import android.icu.util.Calendar as IcuCalendar
 
-/** Hebrew date, computed offline with Android's built-in ICU HebrewCalendar. */
+/** Hebrew dates, computed offline with Android's built-in ICU HebrewCalendar. */
 object HebrewDate {
     private val months = arrayOf(
         "Tishrei", "Cheshvan", "Kislev", "Teves", "Shevat", "Adar I", "Adar",
         "Nisan", "Iyar", "Sivan", "Tammuz", "Av", "Elul"
     )
 
-    fun format(millis: Long, afterSunset: Boolean): String {
+    data class Parts(val day: Int, val month: Int, val year: Int, val monthName: String)
+
+    fun parts(millis: Long, afterSunset: Boolean = false): Parts {
         val hc = HebrewCalendar()
         hc.timeInMillis = millis
         if (afterSunset) hc.add(IcuCalendar.DAY_OF_MONTH, 1)
@@ -30,16 +35,105 @@ object HebrewDate {
         val day = hc.get(IcuCalendar.DAY_OF_MONTH)
         val leap = ((7 * year + 1) % 19) < 7
         val name = if (month == 6 && leap) "Adar II" else months.getOrElse(month) { "" }
-        return "$day $name $year"
+        return Parts(day, month, year, name)
+    }
+
+    /** Hebrew date for the daytime of a civil date. */
+    fun partsOf(date: LocalDate): Parts =
+        parts(date.atTime(12, 0).atZone(ZoneId.systemDefault()).toInstant().toEpochMilli())
+
+    fun format(millis: Long, afterSunset: Boolean): String {
+        val p = parts(millis, afterSunset)
+        return "${p.day} ${p.monthName} ${p.year}"
+    }
+
+    /** 1..30 in Hebrew letters with geresh/gershayim, e.g. 7 -> zayin with geresh, 15 -> tes-vov. */
+    fun gematria(n: Int): String {
+        if (n <= 0) return ""
+        val ones = arrayOf("", "\u05D0", "\u05D1", "\u05D2", "\u05D3", "\u05D4", "\u05D5", "\u05D6", "\u05D7", "\u05D8")
+        val tens = arrayOf("", "\u05D9", "\u05DB", "\u05DC")
+        val s = when (n) {
+            15 -> "\u05D8\u05D5"
+            16 -> "\u05D8\u05D6"
+            else -> tens.getOrElse(n / 10) { "" } + ones[n % 10]
+        }
+        return if (s.length == 1) s + "\u05F3" else s.dropLast(1) + "\u05F4" + s.last()
+    }
+
+    /** Header text for a civil month, e.g. "Kislev - Teves 5787". */
+    fun monthRange(ym: YearMonth): String {
+        val a = partsOf(ym.atDay(1))
+        val b = partsOf(ym.atEndOfMonth())
+        return when {
+            a.monthName == b.monthName && a.year == b.year -> "${a.monthName} ${a.year}"
+            a.year == b.year -> "${a.monthName} \u2013 ${b.monthName} ${b.year}"
+            else -> "${a.monthName} ${a.year} \u2013 ${b.monthName} ${b.year}"
+        }
+    }
+}
+
+private val HEBCAL_HOST = listOf("www", "hebcal", "com").joinToString(".")
+
+/** Israel uses a different holiday and parsha schedule. */
+fun inIsrael(lat: Double, lon: Double) = lat in 29.4..33.4 && lon in 34.2..35.95
+
+data class HolidayItem(val date: LocalDate, val title: String, val category: String, val major: Boolean)
+
+/**
+ * Holidays, Rosh Chodesh, candle lighting and parsha for a whole month, from Hebcal
+ * (free, nonprofit, no ads, CC BY 4.0). Location-based: candle times use the weather location.
+ */
+object HebcalMonth {
+    private val _data = MutableStateFlow<Map<String, List<HolidayItem>>>(emptyMap())
+    val data: StateFlow<Map<String, List<HolidayItem>>> = _data
+    private val fetchedAt = mutableMapOf<String, Long>()
+
+    suspend fun load(ym: YearMonth, s: AppSettings) {
+        val lat = s.weatherLat ?: return
+        val lon = s.weatherLon ?: return
+        val key = "$ym@${String.format(Locale.US, "%.2f,%.2f", lat, lon)}/${s.candleMinutes}"
+        val monthKey = ym.toString()
+        if (!_data.value.containsKey(monthKey)) {
+            Prefs.getCache("hebcal_$key")?.let { raw ->
+                try { _data.value = _data.value + (monthKey to parse(JSONObject(raw))) } catch (_: Exception) {}
+            }
+        }
+        val last = fetchedAt[key]
+        if (last != null && System.currentTimeMillis() - last < 12 * 3600_000L) return
+        val url = "https://" + HEBCAL_HOST + "/hebcal?v=1&cfg=json&maj=on&min=on&mod=on&nx=on&mf=on&ss=on&s=on&c=on&M=on" +
+            "&b=${s.candleMinutes}&year=${ym.year}&month=${ym.monthValue}" +
+            "&geo=pos&latitude=${String.format(Locale.US, "%.4f", lat)}&longitude=${String.format(Locale.US, "%.4f", lon)}" +
+            "&tzid=${TimeZone.getDefault().id}&i=${if (inIsrael(lat, lon)) "on" else "off"}"
+        try {
+            val body = NetUtil.httpGet(url)
+            _data.value = _data.value + (monthKey to parse(JSONObject(body)))
+            fetchedAt[key] = System.currentTimeMillis()
+            Prefs.putCache("hebcal_$key", body)
+        } catch (e: Exception) {
+            EventLog.log("Calendar", "Hebcal month $ym failed: ${e.message}")
+        }
+    }
+
+    private fun parse(o: JSONObject): List<HolidayItem> {
+        val arr = o.optJSONArray("items") ?: return emptyList()
+        val out = mutableListOf<HolidayItem>()
+        for (i in 0 until arr.length()) {
+            val it = arr.optJSONObject(i) ?: continue
+            val dateStr = it.optString("date")
+            if (dateStr.length < 10) continue
+            val date = try { LocalDate.parse(dateStr.substring(0, 10)) } catch (_: Exception) { continue }
+            val category = it.optString("category")
+            val subcat = it.optString("subcat")
+            val major = category == "holiday" && (subcat == "major" || it.optBoolean("yomtov", false))
+            out += HolidayItem(date, it.optString("title"), category, major)
+        }
+        return out.sortedBy { it.date }
     }
 }
 
 data class ZmanItem(val label: String, val value: String, val highlight: Boolean = false)
 
-/**
- * Shabbos and Yom Tov times from Hebcal (free, nonprofit, no ads, CC BY 4.0).
- * Uses the same location as the weather panel.
- */
+/** This week's Shabbos/Yom Tov times from Hebcal, for the weather location. */
 object ZmanimRepository {
     private val _items = MutableStateFlow<List<ZmanItem>>(emptyList())
     val items: StateFlow<List<ZmanItem>> = _items
@@ -48,10 +142,10 @@ object ZmanimRepository {
         val lat = s.weatherLat ?: return
         val lon = s.weatherLon ?: return
         val tz = TimeZone.getDefault().id
-        val url = "https://www.hebcal.com/shabbat?cfg=json" +
+        val url = "https://" + HEBCAL_HOST + "/shabbat?cfg=json" +
             "&latitude=${String.format(Locale.US, "%.4f", lat)}" +
             "&longitude=${String.format(Locale.US, "%.4f", lon)}" +
-            "&tzid=$tz&b=${s.candleMinutes}&M=on"
+            "&tzid=$tz&b=${s.candleMinutes}&M=on&i=${if (inIsrael(lat, lon)) "on" else "off"}"
         try {
             val body = NetUtil.httpGet(url)
             val arr = JSONObject(body).optJSONArray("items") ?: return
