@@ -1,0 +1,709 @@
+@file:OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
+
+package com.menachem.camdeck.ui
+
+import android.Manifest
+import android.content.Intent
+import android.os.Build
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.menachem.camdeck.AppState
+import com.menachem.camdeck.BuildConfig
+import com.menachem.camdeck.data.AppSettings
+import com.menachem.camdeck.data.CameraConfig
+import com.menachem.camdeck.data.LayoutMode
+import com.menachem.camdeck.data.OrientationMode
+import com.menachem.camdeck.data.PanelSide
+import com.menachem.camdeck.data.PlayerEngine
+import com.menachem.camdeck.data.Prefs
+import com.menachem.camdeck.data.ScaleMode
+import com.menachem.camdeck.info.CalInfo
+import com.menachem.camdeck.info.CalendarRepository
+import com.menachem.camdeck.info.Place
+import com.menachem.camdeck.info.WeatherRepository
+import com.menachem.camdeck.info.ZmanimRepository
+import com.menachem.camdeck.kiosk.KioskHelper
+import com.menachem.camdeck.util.EventLog
+import com.menachem.camdeck.util.NetUtil
+import kotlinx.coroutines.launch
+import org.json.JSONObject
+
+private enum class Section(val title: String, val icon: String) {
+    CAMERAS("Cameras", "📹"),
+    DISPLAY("Display", "🖥️"),
+    INFO("Weather & calendar", "⛅"),
+    WIDGETS("Widgets", "🧩"),
+    KIOSK("Always on", "🔒"),
+    DIAGNOSTICS("Diagnostics", "🩺"),
+    BACKUP("Backup", "💾"),
+    ABOUT("About", "ℹ️"),
+}
+
+@Composable
+fun SettingsScreen(activity: MainActivity, settings: AppSettings, onClose: () -> Unit) {
+    var section by rememberSaveable { mutableStateOf(Section.CAMERAS) }
+    Row(Modifier.fillMaxSize().background(Palette.Bg)) {
+        // Navigation rail
+        Column(
+            Modifier
+                .width(230.dp)
+                .fillMaxHeight()
+                .background(Palette.Surface)
+                .padding(12.dp)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = onClose) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = Palette.Text)
+                }
+                Text("Settings", color = Palette.Text, fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
+            }
+            Spacer(Modifier.height(8.dp))
+            Section.entries.forEach { s ->
+                val sel = s == section
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(if (sel) Palette.CardHi else Palette.Surface)
+                        .clickable { section = s }
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(s.icon, fontSize = 18.sp)
+                    Spacer(Modifier.width(12.dp))
+                    Text(s.title, color = if (sel) Palette.Accent else Palette.Text, fontSize = 16.sp)
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+            Button(onClick = onClose, modifier = Modifier.fillMaxWidth()) { Text("Back to display") }
+        }
+        // Content
+        Column(
+            Modifier
+                .weight(1f)
+                .fillMaxHeight()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 24.dp, vertical = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            when (section) {
+                Section.CAMERAS -> CamerasSection(settings)
+                Section.DISPLAY -> DisplaySection(settings)
+                Section.INFO -> InfoSection(activity, settings)
+                Section.WIDGETS -> WidgetsSection(activity, settings)
+                Section.KIOSK -> KioskSection(activity, settings)
+                Section.DIAGNOSTICS -> DiagnosticsSection(activity)
+                Section.BACKUP -> BackupSection(activity, settings)
+                Section.ABOUT -> AboutSection()
+            }
+            Spacer(Modifier.height(40.dp))
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Cameras
+
+@Composable
+private fun CamerasSection(s: AppSettings) {
+    var editing by remember { mutableStateOf<CameraConfig?>(null) }
+    SectionHeader("Cameras", "One stream today; add more any time and they tile automatically. Tap a tile on the display to enlarge it.")
+    if (s.cameras.isEmpty()) {
+        SettingsCard { Hint("No cameras yet. Add your UniFi Protect RTSP link, e.g. rtsp://10.0.0.1:7447/<stream id>.") }
+    }
+    s.cameras.forEachIndexed { index, cam ->
+        SettingsCard {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text(cam.name + if (!cam.enabled) "  (hidden)" else "", color = Palette.Text, fontSize = 17.sp, fontWeight = FontWeight.Medium)
+                    Text(NetUtil.redact(cam.url), color = Palette.TextDim, fontSize = 13.sp)
+                    Text(
+                        "${if (cam.engine == PlayerEngine.VLC) "VLC" else "ExoPlayer"} · ${if (cam.tcp) "TCP" else "UDP"} · ${cam.latencyMs} ms buffer" +
+                            if (cam.subUrl.isNotBlank()) " · grid sub-stream" else "",
+                        color = Palette.TextDim, fontSize = 12.sp
+                    )
+                }
+                IconButton(onClick = { moveCamera(index, -1) }, enabled = index > 0) {
+                    Icon(Icons.Filled.KeyboardArrowUp, "Move up", tint = Palette.TextDim)
+                }
+                IconButton(onClick = { moveCamera(index, 1) }, enabled = index < s.cameras.size - 1) {
+                    Icon(Icons.Filled.KeyboardArrowDown, "Move down", tint = Palette.TextDim)
+                }
+                IconButton(onClick = { editing = cam }) { Icon(Icons.Filled.Edit, "Edit", tint = Palette.Accent) }
+            }
+        }
+    }
+    Button(onClick = { editing = CameraConfig(name = "Camera ${s.cameras.size + 1}") }) {
+        Icon(Icons.Filled.Add, null)
+        Spacer(Modifier.width(8.dp))
+        Text("Add camera")
+    }
+
+    SettingsCard {
+        SliderRow("Restart a frozen stream after", s.stallTimeoutSec, 5..120, 5, { "$it s" }) { v ->
+            Prefs.update { it.copy(stallTimeoutSec = v) }
+        }
+        Hint("Like your Pi script: if no new video data arrives for this long, the stream is reopened. Retries back off 2 → 4 → 8 → 16 → 30 s, and pause while Wi-Fi is down.")
+        ThinDivider()
+        SliderRow("Preventive refresh every", s.periodicRestartHours, 0..24, 1, { if (it == 0) "Off" else "$it h" }) { v ->
+            Prefs.update { it.copy(periodicRestartHours = v) }
+        }
+        ThinDivider()
+        SwitchRow("Show camera name and LIVE badge", null, s.showCameraLabels) { v -> Prefs.update { it.copy(showCameraLabels = v) } }
+    }
+
+    editing?.let { cam ->
+        CameraEditDialog(
+            initial = cam,
+            isNew = s.cameras.none { it.id == cam.id },
+            onSave = { updated ->
+                Prefs.update { st ->
+                    val list = if (st.cameras.any { it.id == updated.id }) st.cameras.map { if (it.id == updated.id) updated else it }
+                    else st.cameras + updated
+                    st.copy(cameras = list)
+                }
+                EventLog.log("Settings", "Saved camera ${updated.name}")
+                editing = null
+            },
+            onDelete = { id ->
+                Prefs.update { st -> st.copy(cameras = st.cameras.filterNot { it.id == id }) }
+                editing = null
+            },
+            onDismiss = { editing = null }
+        )
+    }
+}
+
+private fun moveCamera(index: Int, delta: Int) {
+    Prefs.update { st ->
+        val list = st.cameras.toMutableList()
+        val target = index + delta
+        if (target !in list.indices) return@update st
+        val item = list.removeAt(index)
+        list.add(target, item)
+        st.copy(cameras = list)
+    }
+}
+
+@Composable
+private fun CameraEditDialog(
+    initial: CameraConfig,
+    isNew: Boolean,
+    onSave: (CameraConfig) -> Unit,
+    onDelete: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var c by remember { mutableStateOf(initial) }
+    var testResult by remember { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope()
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(if (isNew) "Add camera" else "Edit camera") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(c.name, { v -> c = c.copy(name = v) }, label = { Text("Name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(
+                    c.url, { v -> c = c.copy(url = v.trim()) },
+                    label = { Text("Stream URL (rtsp://…)") }, singleLine = true, modifier = Modifier.fillMaxWidth(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri)
+                )
+                NetUtil.unifiRtspsToRtsp(c.url)?.let { converted ->
+                    TextButton(onClick = { c = c.copy(url = converted) }) { Text("Convert UniFi rtsps:7441 link to rtsp:7447") }
+                }
+                OutlinedTextField(
+                    c.subUrl, { v -> c = c.copy(subUrl = v.trim()) },
+                    label = { Text("Optional low-res URL for the grid") }, singleLine = true, modifier = Modifier.fillMaxWidth(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri)
+                )
+                Hint("With several cameras, tiles use the low-res stream (UniFi \"Medium/Low\" quality) and switch to the main stream when you tap one.")
+                ChoiceRow("Player engine", PlayerEngine.entries.map { it to it.label }, c.engine) { v -> c = c.copy(engine = v) }
+                SwitchRow("RTSP over TCP", "Same as cvlc --rtsp-tcp. Most reliable on Wi-Fi.", c.tcp) { v -> c = c.copy(tcp = v) }
+                SliderRow("Buffer (latency)", c.latencyMs, 100..3000, 100, { "$it ms" }) { v -> c = c.copy(latencyMs = v) }
+                ChoiceRow("Picture", ScaleMode.entries.map { it to it.label }, c.scale) { v -> c = c.copy(scale = v) }
+                SwitchRow("Play audio", null, c.audio) { v -> c = c.copy(audio = v) }
+                SwitchRow("Show on display", null, c.enabled) { v -> c = c.copy(enabled = v) }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedButton(onClick = {
+                        testResult = "Testing…"
+                        scope.launch {
+                            val ep = NetUtil.endpoint(c.url)
+                            testResult = if (ep == null) "That URL can't be parsed." else {
+                                val err = NetUtil.tcpProbe(ep, 3000)
+                                if (err == null) "✅ ${ep.host}:${ep.port} is reachable." else "❌ ${ep.host}:${ep.port}: $err"
+                            }
+                        }
+                    }) { Text("Test connection") }
+                    Spacer(Modifier.width(12.dp))
+                    testResult?.let { Text(it, color = Palette.TextDim, fontSize = 13.sp) }
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = { onSave(c) }, enabled = c.url.isNotBlank()) { Text("Save") }
+        },
+        dismissButton = {
+            Row {
+                if (!isNew) TextButton(onClick = { onDelete(c.id) }) {
+                    Icon(Icons.Filled.Delete, null, tint = Palette.Bad)
+                    Text(" Delete", color = Palette.Bad)
+                }
+                TextButton(onClick = onDismiss) { Text("Cancel") }
+            }
+        }
+    )
+}
+
+// ---------------------------------------------------------------- Display
+
+@Composable
+private fun DisplaySection(s: AppSettings) {
+    SectionHeader("Display")
+    SettingsCard {
+        ChoiceRow("Layout", LayoutMode.entries.map { it to it.label }, s.layout) { v -> Prefs.update { it.copy(layout = v) } }
+        ChoiceRow("Info panel side", PanelSide.entries.map { it to it.label }, s.panelSide) { v -> Prefs.update { it.copy(panelSide = v) } }
+        SliderRow("Info panel width", s.panelWidthPct, 20..45, 1, { "$it%" }) { v -> Prefs.update { it.copy(panelWidthPct = v) } }
+        ChoiceRow("Orientation", OrientationMode.entries.map { it to it.label }, s.orientation) { v -> Prefs.update { it.copy(orientation = v) } }
+    }
+    SettingsCard {
+        SwitchRow("Clock", null, s.showClock) { v -> Prefs.update { it.copy(showClock = v) } }
+        SwitchRow("24-hour time", null, s.use24h) { v -> Prefs.update { it.copy(use24h = v) } }
+        SwitchRow("Show seconds", null, s.showSeconds) { v -> Prefs.update { it.copy(showSeconds = v) } }
+        SwitchRow("Hebrew date", "Calculated on the tablet. Advances at sunset when a weather location is set.", s.showHebrewDate) { v ->
+            Prefs.update { it.copy(showHebrewDate = v) }
+        }
+    }
+    SettingsCard {
+        SliderRow("Daytime brightness", s.dayBrightnessPct, 0..100, 5, { if (it == 0) "System" else "$it%" }) { v ->
+            Prefs.update { it.copy(dayBrightnessPct = v) }
+        }
+        ThinDivider()
+        SwitchRow("Dim at night", "Lowers the backlight on a schedule. The stream keeps running.", s.nightDim) { v -> Prefs.update { it.copy(nightDim = v) } }
+        if (s.nightDim) {
+            SliderRow("Night starts", s.nightStartHour, 0..23, 1, { hourLabel(it) }) { v -> Prefs.update { it.copy(nightStartHour = v) } }
+            SliderRow("Night ends", s.nightEndHour, 0..23, 1, { hourLabel(it) }) { v -> Prefs.update { it.copy(nightEndHour = v) } }
+            SliderRow("Night brightness", s.nightBrightnessPct, 1..60, 1, { "$it%" }) { v -> Prefs.update { it.copy(nightBrightnessPct = v) } }
+        }
+    }
+}
+
+private fun hourLabel(h: Int) = when {
+    h == 0 -> "12 AM"
+    h < 12 -> "$h AM"
+    h == 12 -> "12 PM"
+    else -> "${h - 12} PM"
+}
+
+// ---------------------------------------------------------------- Weather, calendar, zmanim
+
+@Composable
+private fun InfoSection(activity: MainActivity, s: AppSettings) {
+    val scope = rememberCoroutineScope()
+    var query by remember { mutableStateOf("") }
+    var results by remember { mutableStateOf<List<Place>>(emptyList()) }
+    var searching by remember { mutableStateOf(false) }
+    var calendars by remember { mutableStateOf<List<CalInfo>>(emptyList()) }
+    val tick by AppState.resumeTick.collectAsState()
+    var permTick by remember { mutableStateOf(0) }
+    val hasCal = remember(tick, permTick) { CalendarRepository.hasPermission(activity) }
+    val calPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        permTick++
+        if (granted) Prefs.update { it.copy(showCalendar = true) }
+    }
+    LaunchedEffect(hasCal) { if (hasCal) calendars = CalendarRepository.calendars(activity) }
+
+    SectionHeader("Weather", "Open-Meteo: free, no account, no ads, no tracking.")
+    SettingsCard {
+        SwitchRow("Show weather", null, s.showWeather) { v -> Prefs.update { it.copy(showWeather = v) } }
+        ChoiceRow("Units", listOf(true to "°F, mph", false to "°C, km/h"), s.fahrenheit) { v -> Prefs.update { it.copy(fahrenheit = v) } }
+        Text(
+            if (s.weatherPlace.isBlank()) "Location: not set" else "Location: ${s.weatherPlace}",
+            color = Palette.Text, fontSize = 15.sp, modifier = Modifier.padding(vertical = 6.dp)
+        )
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(query, { query = it }, label = { Text("Search town or ZIP area") }, singleLine = true, modifier = Modifier.weight(1f))
+            Spacer(Modifier.width(10.dp))
+            Button(onClick = {
+                searching = true
+                scope.launch {
+                    results = try { WeatherRepository.search(query) } catch (e: Exception) {
+                        Toast.makeText(activity, "Search failed: ${e.message}", Toast.LENGTH_SHORT).show(); emptyList()
+                    }
+                    searching = false
+                }
+            }, enabled = query.isNotBlank() && !searching) { Text(if (searching) "…" else "Search") }
+        }
+        results.forEach { p ->
+            Text(
+                "${p.name}${if (p.detail.isNotBlank()) ", ${p.detail}" else ""}",
+                color = Palette.Accent, fontSize = 15.sp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable {
+                        Prefs.update { it.copy(weatherPlace = "${p.name}, ${p.detail}", weatherLat = p.lat, weatherLon = p.lon) }
+                        results = emptyList()
+                        scope.launch {
+                            WeatherRepository.refresh(Prefs.current)
+                            ZmanimRepository.refresh(Prefs.current)
+                        }
+                    }
+                    .padding(vertical = 8.dp)
+            )
+        }
+    }
+
+    SectionHeader("Calendar", "Read-only. Shows events from calendars synced to this tablet (Samsung, Google…).")
+    SettingsCard {
+        if (!hasCal) {
+            CheckRow("Calendar access", "Needed to read upcoming events", false, "Allow") {
+                calPermission.launch(Manifest.permission.READ_CALENDAR)
+            }
+        } else {
+            SwitchRow("Show upcoming events", null, s.showCalendar) { v -> Prefs.update { it.copy(showCalendar = v) } }
+            SliderRow("Days ahead", s.calendarDays, 1..14, 1, { "$it" }) { v -> Prefs.update { it.copy(calendarDays = v) } }
+            if (calendars.isNotEmpty()) {
+                Text("Calendars (none ticked = all)", color = Palette.TextDim, fontSize = 13.sp, modifier = Modifier.padding(top = 6.dp))
+                calendars.forEach { cal ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(checked = cal.id in s.calendarIds, onCheckedChange = { on ->
+                            Prefs.update { st -> st.copy(calendarIds = if (on) st.calendarIds + cal.id else st.calendarIds - cal.id) }
+                        })
+                        Text("${cal.name}  ", color = Palette.Text, fontSize = 15.sp)
+                        Text(cal.account, color = Palette.TextDim, fontSize = 12.sp)
+                    }
+                }
+            }
+        }
+        Hint("Prefer Samsung's own look? Add the Samsung Calendar widget in the Widgets section instead.")
+    }
+
+    SectionHeader("Shabbos & Yom Tov times", "From Hebcal (free, nonprofit, no ads). Uses the weather location.")
+    SettingsCard {
+        SwitchRow("Show candle lighting, havdalah and parsha", null, s.showZmanim) { v -> Prefs.update { it.copy(showZmanim = v) } }
+        ChoiceRow("Candle lighting before sunset", listOf(18 to "18 min", 20 to "20 min", 22 to "22 min", 30 to "30 min", 40 to "40 min"), s.candleMinutes) { v ->
+            Prefs.update { it.copy(candleMinutes = v) }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Widgets
+
+@Composable
+private fun WidgetsSection(activity: MainActivity, s: AppSettings) {
+    var picking by remember { mutableStateOf(false) }
+    SectionHeader("Widgets", "Any Android home-screen widget (Samsung Calendar month view, Google weather, world clocks…) can live in the info panel.")
+    SettingsCard {
+        SwitchRow("Show widgets in the panel", null, s.showWidgets) { v -> Prefs.update { it.copy(showWidgets = v) } }
+    }
+    s.widgets.forEach { slot ->
+        val info = remember(slot.id) { activity.widgetHost.manager.getAppWidgetInfo(slot.id) }
+        SettingsCard {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text(info?.loadLabel(activity.packageManager) ?: "Widget #${slot.id}", color = Palette.Text, fontSize = 16.sp)
+                    Text(info?.provider?.packageName ?: "Provider missing (app uninstalled?)", color = Palette.TextDim, fontSize = 12.sp)
+                }
+                IconButton(onClick = { activity.widgetHost.remove(slot.id) }) { Icon(Icons.Filled.Delete, "Remove", tint = Palette.Bad) }
+            }
+            SliderRow("Height", slot.heightDp, 80..500, 10, { "$it dp" }) { v ->
+                Prefs.update { st -> st.copy(widgets = st.widgets.map { if (it.id == slot.id) it.copy(heightDp = v) else it }) }
+            }
+        }
+    }
+    Button(onClick = { picking = true }) {
+        Icon(Icons.Filled.Add, null)
+        Spacer(Modifier.width(8.dp))
+        Text("Add widget")
+    }
+    if (picking) {
+        val providers = remember { activity.widgetHost.providers() }
+        AlertDialog(
+            onDismissRequest = { picking = false },
+            title = { Text("Choose a widget") },
+            text = {
+                Column(Modifier.heightIn(max = 480.dp).verticalScroll(rememberScrollState())) {
+                    if (providers.isEmpty()) Hint("No widgets found on this tablet.")
+                    providers.forEach { p ->
+                        Column(
+                            Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    picking = false
+                                    activity.widgetHost.add(p.info)
+                                }
+                                .padding(vertical = 10.dp)
+                        ) {
+                            Text(p.label, color = Palette.Text, fontSize = 16.sp)
+                            Text(p.appName, color = Palette.TextDim, fontSize = 12.sp)
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { picking = false }) { Text("Close") } }
+        )
+    }
+}
+
+// ---------------------------------------------------------------- Always on (kiosk)
+
+@Composable
+private fun KioskSection(activity: MainActivity, s: AppSettings) {
+    val tick by AppState.resumeTick.collectAsState()
+    var refresh by remember { mutableStateOf(0) }
+    val notifPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { refresh++ }
+    val isHome = remember(tick, refresh) { KioskHelper.isDefaultHome(activity) }
+    val overlay = remember(tick, refresh) { KioskHelper.canDrawOverlays(activity) }
+    val battery = remember(tick, refresh) { KioskHelper.ignoresBatteryOptimizations(activity) }
+    val hibernation = remember(tick, refresh) { KioskHelper.exemptFromHibernation(activity) }
+    val notifs = remember(tick, refresh) { KioskHelper.notificationsAllowed(activity) }
+    val owner = remember(tick, refresh) { KioskHelper.isDeviceOwner(activity) }
+    val bucket = remember(tick, refresh) { KioskHelper.standbyBucket(activity) }
+    var showRemoveOwner by remember { mutableStateOf(false) }
+    var pinDraft by remember { mutableStateOf("") }
+
+    SectionHeader("Always on", "Each green dot removes one way One UI can close or bury the display.")
+    SettingsCard {
+        CheckRow(
+            "Use CamDeck as the Home app",
+            "Strongest option. After every reboot Android opens CamDeck itself, and Home always returns here.",
+            isHome, if (isHome) "Change" else "Set"
+        ) { KioskHelper.openExternal(activity, KioskHelper.homeSettingsIntent()) }
+        ThinDivider()
+        CheckRow(
+            "Display over other apps",
+            "Lets CamDeck reopen itself after a reboot, crash, or when another app covers it.",
+            overlay, if (overlay) null else "Allow"
+        ) { KioskHelper.openExternal(activity, KioskHelper.overlayIntent(activity)) }
+        ThinDivider()
+        CheckRow(
+            "Battery: Unrestricted",
+            "Stops Android's battery optimizer from pausing the stream and keep-alive service.",
+            battery, if (battery) null else "Allow"
+        ) { KioskHelper.openExternal(activity, KioskHelper.batteryIntent(activity)) }
+        ThinDivider()
+        if (KioskHelper.isSamsung()) {
+            CheckRow(
+                "Samsung: Never sleeping apps",
+                "One UI keeps its own sleep lists. Add CamDeck under Battery → Background usage limits → Never sleeping apps. This can't be checked automatically.",
+                null, "Open"
+            ) {
+                KioskHelper.openExternal(activity, KioskHelper.samsungNeverSleepIntent(), Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            }
+            ThinDivider()
+        }
+        if (hibernation != null) {
+            CheckRow(
+                "Don't pause app if unused",
+                "Turn off \"Pause app activity if unused\" so permissions are never revoked.",
+                hibernation, if (hibernation) null else "Open"
+            ) { KioskHelper.openExternal(activity, KioskHelper.hibernationIntent(activity)) }
+            ThinDivider()
+        }
+        CheckRow(
+            "Notification permission",
+            "Shows the small \"CamDeck is running\" notice that keeps the service in the foreground.",
+            notifs, if (notifs) null else "Allow"
+        ) {
+            if (Build.VERSION.SDK_INT >= 33) notifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        ThinDivider()
+        Hint("Android's current opinion of this app: $bucket. \"Active\" means the system treats it as in use.")
+    }
+
+    SettingsCard {
+        SwitchRow("Start on boot", "Open the display automatically after the tablet restarts.", s.startOnBoot) { v -> Prefs.update { it.copy(startOnBoot = v) } }
+        SwitchRow("Return to the display automatically", "If another app or the home screen stays open, come back.", s.autoReturn) { v ->
+            Prefs.update { it.copy(autoReturn = v) }
+        }
+        if (s.autoReturn) {
+            SliderRow("Return after", s.autoReturnSeconds, 10..300, 10, { "$it s" }) { v -> Prefs.update { it.copy(autoReturnSeconds = v) } }
+        }
+    }
+
+    SectionHeader("Pin & lock")
+    SettingsCard {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            OutlinedButton(onClick = {
+                try { activity.startLockTask() } catch (e: Exception) {
+                    Toast.makeText(activity, "Turn on Settings → Security → Pin app first", Toast.LENGTH_LONG).show()
+                }
+            }) { Text("Pin display now") }
+            OutlinedButton(onClick = {
+                AppState.suppressAutoReturn(10 * 60_000L)
+                try { activity.stopLockTask() } catch (_: Exception) {}
+                val other = KioskHelper.otherLauncherIntent(activity)
+                if (other != null) KioskHelper.openExternal(activity, other) else activity.moveTaskToBack(true)
+            }) { Text("Use other apps for 10 min") }
+        }
+        Hint("Samsung's own \"Pin app\" is lost on reboot. Device-owner mode below re-pins automatically every time.")
+        ThinDivider()
+        Text(if (s.pin.isBlank()) "Settings PIN: not set (anyone can open Settings)" else "Settings PIN: set", color = Palette.Text, fontSize = 15.sp, modifier = Modifier.padding(top = 8.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(
+                pinDraft, { v -> pinDraft = v.filter { it.isDigit() }.take(8) },
+                label = { Text("New PIN (4–8 digits)") }, singleLine = true,
+                visualTransformation = PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                modifier = Modifier.weight(1f)
+            )
+            Spacer(Modifier.width(10.dp))
+            Button(onClick = { Prefs.update { it.copy(pin = pinDraft) }; pinDraft = ""; Toast.makeText(activity, "PIN saved", Toast.LENGTH_SHORT).show() }, enabled = pinDraft.length >= 4) { Text("Save") }
+            if (s.pin.isNotBlank()) {
+                Spacer(Modifier.width(6.dp))
+                TextButton(onClick = { Prefs.update { it.copy(pin = "") } }) { Text("Remove") }
+            }
+        }
+        Hint("Forgot it? From a computer: adb shell am broadcast -a com.menachem.camdeck.RESET_PIN -n com.menachem.camdeck/.kiosk.AdminCommandReceiver")
+    }
+
+    SectionHeader("Device-owner kiosk (advanced)")
+    SettingsCard {
+        CheckRow(
+            "Device owner",
+            if (owner) "Active. CamDeck re-pins itself after every boot, stays the Home app, and keeps the screen on while charging."
+            else "Optional. Gives true kiosk mode that survives reboots without any prompts. Set up once with adb.",
+            owner, null
+        ) {}
+        SwitchRow("Re-pin automatically (device owner only)", null, s.autoLockTask) { v -> Prefs.update { it.copy(autoLockTask = v) } }
+        if (!owner) {
+            Hint("1) Remove all accounts (Samsung and Google) from the tablet: Settings → Accounts and backup → Manage accounts.\n2) Enable USB debugging and run:\n   adb shell dpm set-device-owner com.menachem.camdeck/.kiosk.AdminReceiver\n3) Add the accounts back afterwards if you want.")
+        } else {
+            OutlinedButton(onClick = { showRemoveOwner = true }) { Text("Remove device owner") }
+        }
+    }
+    if (showRemoveOwner) {
+        AlertDialog(
+            onDismissRequest = { showRemoveOwner = false },
+            title = { Text("Remove device owner?") },
+            text = { Text("Unpins the display and turns CamDeck back into a normal app. You can set it up again later with adb.") },
+            confirmButton = {
+                Button(onClick = {
+                    try { activity.stopLockTask() } catch (_: Exception) {}
+                    KioskHelper.removeDeviceOwner(activity)
+                    showRemoveOwner = false
+                    refresh++
+                }) { Text("Remove") }
+            },
+            dismissButton = { TextButton(onClick = { showRemoveOwner = false }) { Text("Cancel") } }
+        )
+    }
+}
+
+// ---------------------------------------------------------------- Diagnostics
+
+@Composable
+private fun DiagnosticsSection(activity: MainActivity) {
+    val lines by EventLog.flow.collectAsState()
+    SectionHeader("Diagnostics", "Boots, reconnects, stalls and crashes, newest first. Stream tokens are shortened.")
+    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        OutlinedButton(onClick = {
+            val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, EventLog.asText())
+            KioskHelper.openExternal(activity, Intent.createChooser(send, "Share CamDeck log"))
+        }) { Text("Share log") }
+        OutlinedButton(onClick = { EventLog.clear() }) { Text("Clear") }
+    }
+    SettingsCard {
+        Text(
+            if (lines.isEmpty()) "Log is empty." else lines.takeLast(300).asReversed().joinToString("\n"),
+            color = Palette.TextDim, fontSize = 12.sp, fontFamily = FontFamily.Monospace, lineHeight = 16.sp
+        )
+    }
+}
+
+// ---------------------------------------------------------------- Backup
+
+@Composable
+private fun BackupSection(activity: MainActivity, s: AppSettings) {
+    var importText by remember { mutableStateOf("") }
+    SectionHeader("Backup", "Save your cameras and layout so a reinstall or a second tablet takes seconds.")
+    SettingsCard {
+        Hint("The export includes your stream URLs (and their tokens). Keep it private.")
+        OutlinedButton(onClick = {
+            val json = s.copy(widgets = emptyList()).toJson().toString(2)
+            val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, json)
+            KioskHelper.openExternal(activity, Intent.createChooser(send, "Export CamDeck settings"))
+        }) { Text("Export settings") }
+        SpacerV(10)
+        OutlinedTextField(
+            importText, { importText = it }, label = { Text("Paste exported settings here") },
+            modifier = Modifier.fillMaxWidth().height(140.dp)
+        )
+        SpacerV(6)
+        Button(onClick = {
+            try {
+                val parsed = AppSettings.fromJson(JSONObject(importText))
+                Prefs.update { cur -> parsed.copy(widgets = cur.widgets) }
+                importText = ""
+                Toast.makeText(activity, "Settings imported", Toast.LENGTH_SHORT).show()
+            } catch (e: Exception) {
+                Toast.makeText(activity, "That doesn't look like a CamDeck export", Toast.LENGTH_LONG).show()
+            }
+        }, enabled = importText.isNotBlank()) { Text("Import") }
+    }
+}
+
+// ---------------------------------------------------------------- About
+
+@Composable
+private fun AboutSection() {
+    SectionHeader("About CamDeck", "Version ${BuildConfig.VERSION_NAME}")
+    SettingsCard {
+        Hint("Video: libVLC (VideoLAN, LGPL-2.1) and Media3 ExoPlayer (Google, Apache-2.0), used as published libraries.")
+        Hint("Weather: Open-Meteo.com (CC BY 4.0). Shabbos times: Hebcal.com (CC BY 4.0). Hebrew date: Android ICU.")
+        Hint("No ads, no analytics. The only network traffic is your camera streams, Open-Meteo, and Hebcal if enabled.")
+    }
+    Box(Modifier.fillMaxWidth())
+}
