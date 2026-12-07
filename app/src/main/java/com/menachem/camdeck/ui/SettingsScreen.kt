@@ -66,6 +66,7 @@ import com.menachem.camdeck.BuildConfig
 import com.menachem.camdeck.data.AppSettings
 import com.menachem.camdeck.data.CameraConfig
 import com.menachem.camdeck.data.ClockPlacement
+import com.menachem.camdeck.data.DecoderMode
 import com.menachem.camdeck.data.LayoutMode
 import com.menachem.camdeck.data.OrientationMode
 import com.menachem.camdeck.data.PanelSide
@@ -90,6 +91,7 @@ private enum class Section(val title: String, val icon: String) {
     CAMERAS("Cameras", "\uD83D\uDCF9"),
     DISPLAY("Display", "\uD83D\uDDA5\uFE0F"),
     INFO("Weather & calendar", "\u26C5"),
+    ZMANIM("MyZmanim", "\uD83D\uDD6F\uFE0F"),
     WIDGETS("Widgets", "\uD83E\uDDE9"),
     KIOSK("Always on", "\uD83D\uDD12"),
     UPDATES("Updates", "\u2B06\uFE0F"),
@@ -153,6 +155,7 @@ fun SettingsScreen(activity: MainActivity, settings: AppSettings, onClose: () ->
                 Section.CAMERAS -> CamerasSection(settings)
                 Section.DISPLAY -> DisplaySection(settings)
                 Section.INFO -> InfoSection(activity, settings)
+                Section.ZMANIM -> MyZmanimSettings(settings)
                 Section.WIDGETS -> WidgetsSection(activity, settings)
                 Section.KIOSK -> KioskSection(activity, settings)
                 Section.UPDATES -> UpdatesSection(activity, settings)
@@ -187,6 +190,8 @@ private fun CamerasSection(s: AppSettings) {
                         append(" \u00B7 ${cam.latencyMs} ms buffer")
                         if (cam.subUrl.isNotBlank()) append(" \u00B7 grid sub-stream")
                         if (cam.autoRtsp && NetUtil.isRtsps(cam.url)) append(" \u00B7 plays as rtsp://")
+                        if (cam.decoder == DecoderMode.HARDWARE) append(" \u00B7 hardware decoder")
+                        if (cam.decoder == DecoderMode.SOFTWARE) append(" \u00B7 software decoder")
                     }
                     Text(details, color = Palette.TextDim, fontSize = 12.sp)
                 }
@@ -210,7 +215,12 @@ private fun CamerasSection(s: AppSettings) {
         SliderRow("Restart a frozen stream after", s.stallTimeoutSec, 5..120, 5, { "$it s" }) { v ->
             Prefs.update { it.copy(stallTimeoutSec = v) }
         }
-        Hint("Like your Pi script: if no new video data arrives for this long, the stream is reopened. Retries back off 2 \u2192 4 \u2192 8 \u2192 16 \u2192 30 s, and pause while Wi-Fi is down.")
+        Hint("If the picture stops changing for this long, the stream is reopened. Retries back off 2 \u2192 4 \u2192 8 \u2192 16 \u2192 30 s, and pause while Wi-Fi is down.")
+        ThinDivider()
+        SliderRow("Show NOT LIVE when the picture is older than", s.freezeWarnSec, 2..15, 1, { "$it s" }) { v ->
+            Prefs.update { it.copy(freezeWarnSec = v) }
+        }
+        Hint("LIVE is only shown while new pictures are reaching the screen. A frozen picture gets a red frame and a NOT LIVE banner with the time of the last real picture.")
         ThinDivider()
         SliderRow("Preventive refresh every", s.periodicRestartHours, 0..24, 1, { if (it == 0) "Off" else "$it h" }) { v ->
             Prefs.update { it.copy(periodicRestartHours = v) }
@@ -308,6 +318,8 @@ private fun CameraEditDialog(
                 RtspsHelper(c.subUrl, c.autoRtsp) { converted -> c = c.copy(subUrl = converted) }
                 Hint("With several cameras, tiles use the low-res stream (UniFi \"Medium/Low\" quality) and switch to the main stream when you tap one.")
                 ChoiceRow("Player engine", PlayerEngine.entries.map { it to it.label }, c.engine) { v -> c = c.copy(engine = v) }
+                ChoiceRow("Video decoder", DecoderMode.entries.map { it to it.label }, c.decoder) { v -> c = c.copy(decoder = v) }
+                Hint("Auto uses the tablet's hardware decoder and switches this camera to software decoding if the picture keeps freezing while data is still arriving.")
                 SwitchRow("RTSP over TCP", "Same as cvlc --rtsp-tcp. Most reliable on Wi-Fi.", c.tcp) { v -> c = c.copy(tcp = v) }
                 SliderRow("Buffer (latency)", c.latencyMs, 100..3000, 100, { "$it ms" }) { v -> c = c.copy(latencyMs = v) }
                 ChoiceRow("Picture", ScaleMode.entries.map { it to it.label }, c.scale) { v -> c = c.copy(scale = v) }
@@ -814,9 +826,9 @@ private fun BackupSection(activity: MainActivity, s: AppSettings) {
     var importText by remember { mutableStateOf("") }
     SectionHeader("Backup", "Save your cameras and layout so a reinstall or a second tablet takes seconds.")
     SettingsCard {
-        Hint("The export includes your stream URLs (and their tokens), but not the GitHub token. Keep it private.")
+        Hint("The export includes your stream URLs (and their tokens), but not the GitHub token or the MyZmanim key. Keep it private.")
         OutlinedButton(onClick = {
-            val json = s.copy(widgets = emptyList(), updateToken = "").toJson().toString(2)
+            val json = s.copy(widgets = emptyList(), updateToken = "", mzKey = "").toJson().toString(2)
             val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, json)
             KioskHelper.openExternal(activity, Intent.createChooser(send, "Export CamDeck settings"))
         }) { Text("Export settings") }
@@ -829,7 +841,7 @@ private fun BackupSection(activity: MainActivity, s: AppSettings) {
         Button(onClick = {
             try {
                 val parsed = AppSettings.fromJson(JSONObject(importText))
-                Prefs.update { cur -> parsed.copy(widgets = cur.widgets, updateToken = cur.updateToken) }
+                Prefs.update { cur -> parsed.copy(widgets = cur.widgets, updateToken = cur.updateToken, mzKey = parsed.mzKey.ifBlank { cur.mzKey }) }
                 importText = ""
                 Toast.makeText(activity, "Settings imported", Toast.LENGTH_SHORT).show()
             } catch (e: Exception) {
@@ -847,7 +859,7 @@ private fun AboutSection() {
     SettingsCard {
         Hint("Video: libVLC (VideoLAN, LGPL-2.1) and Media3 ExoPlayer (Google, Apache-2.0), used as published libraries.")
         Hint("Weather: Open-Meteo.com (CC BY 4.0). Jewish calendar: Hebcal.com (CC BY 4.0) and Android ICU for Hebrew dates.")
-        Hint("No ads, no analytics. Network traffic: your camera streams, Open-Meteo, Hebcal, and GitHub when checking for updates.")
+        Hint("No ads, no analytics. Network traffic: your camera streams, Open-Meteo, Hebcal, MyZmanim (only if you set it up), and GitHub when checking for updates.")
     }
     Box(Modifier.fillMaxWidth())
 }
