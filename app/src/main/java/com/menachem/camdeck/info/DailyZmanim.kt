@@ -32,6 +32,8 @@ import java.util.TimeZone
  * Both are mapped onto the same keys ("shkiah", "shma", ...) so the user's choice of which zmanim
  * to show keeps working whichever source answers.
  *
+ * Host names are built from parts: the upload path replaces literal web addresses.
+ *
  * Concurrency: one Mutex serialises refreshes (dashboard loop, Settings "Load now"), so two
  * downloads never race and older data never overwrites newer data.
  */
@@ -159,7 +161,7 @@ object DailyZmanim {
         val type = if (useCity) 1 else 2
         val tdate = "${date.monthValue}-${date.dayOfMonth}-${date.year}"
         val slash = "${date.monthValue}/${date.dayOfMonth}/${date.year}"
-        val host = "https://<scrubbed-url-domain>." + listOf("chabad", "org").joinToString(".")
+        val host = "https://" + listOf("www", "chabad", "org").joinToString(".")
         val url = "$host/webservices/zmanim/zmanim/Get_Zmanim?locationid=${enc(id)}&locationtype=$type" +
             "&tdate=$tdate&aid=143790&startdate=${enc(slash)}&enddate=${enc(slash)}"
         val text = NetUtil.httpGet(
@@ -221,7 +223,7 @@ object DailyZmanim {
     private suspend fun fetchHebcal(s: AppSettings, date: LocalDate): Day {
         val lat = s.weatherLat ?: throw IllegalStateException("no location")
         val lon = s.weatherLon ?: throw IllegalStateException("no location")
-        val host = "https://<scrubbed-url-domain>." + listOf("hebcal", "com").joinToString(".")
+        val host = "https://" + listOf("www", "hebcal", "com").joinToString(".")
         val url = "$host/zmanim?cfg=json" +
             "&latitude=" + String.format(Locale.US, "%.5f", lat) +
             "&longitude=" + String.format(Locale.US, "%.5f", lon) +
