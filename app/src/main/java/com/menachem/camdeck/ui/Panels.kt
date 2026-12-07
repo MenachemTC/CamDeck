@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -52,10 +53,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.menachem.camdeck.data.AppSettings
+import com.menachem.camdeck.data.ClockPlacement
+import com.menachem.camdeck.data.LayoutMode
 import com.menachem.camdeck.data.Placement
 import com.menachem.camdeck.data.WidgetSlot
+import com.menachem.camdeck.data.ZSpot
 import com.menachem.camdeck.info.CalEvent
 import com.menachem.camdeck.info.CalendarRepository
+import com.menachem.camdeck.info.DailyZmanim
 import com.menachem.camdeck.info.HebcalMonth
 import com.menachem.camdeck.info.HebrewDate
 import com.menachem.camdeck.info.HolidayItem
@@ -129,7 +134,7 @@ fun panelItems(s: AppSettings, where: Placement): List<PanelItem> {
  */
 @Composable
 fun SidePanel(activity: MainActivity, settings: AppSettings, items: List<PanelItem>, modifier: Modifier) {
-    Column(modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    Column(modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         items.forEach { item ->
             val h = if (item is PanelItem.Widget) 0 else settings.cardHeights[item.sizeKey] ?: 0
             val mod = if (h > 0) Modifier.fillMaxWidth().height(h.dp) else Modifier.fillMaxWidth()
@@ -141,10 +146,12 @@ fun SidePanel(activity: MainActivity, settings: AppSettings, items: List<PanelIt
 /** Horizontal row of compact cards above or below the camera. Widths are relative. */
 @Composable
 fun Strip(activity: MainActivity, settings: AppSettings, items: List<PanelItem>, modifier: Modifier) {
-    Row(modifier, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+    // The row is only as tall as its tallest card (up to the strip height), so a short card
+    // doesn't leave an empty box under the camera.
+    Row(modifier, horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.Top) {
         items.forEach { item ->
             val w = (settings.cardWidths[item.sizeKey] ?: defaultWidth(item.sizeKey)).coerceIn(3, 50)
-            PanelItemView(activity, settings, item, compact = true, modifier = Modifier.weight(w / 10f).fillMaxHeight())
+            PanelItemView(activity, settings, item, compact = true, modifier = Modifier.weight(w / 10f))
         }
     }
 }
@@ -191,8 +198,12 @@ private fun timePattern(s: AppSettings) = when {
     else -> "h:mm"
 }
 
-/** True after today's sunset at the weather location (the Hebrew date has already advanced). */
-private fun isAfterSunset(): Boolean {
+/** True after today's shkiah (from the zmanim, else the weather sunset): the Hebrew date has advanced. */
+private fun isAfterSunset(day: DailyZmanim.Day? = DailyZmanim.state.value.day): Boolean {
+    val now = LocalDateTime.now()
+    day?.entries?.firstOrNull { it.key == "shkiah" }?.time?.let { sk ->
+        if (sk.toLocalDate() == now.toLocalDate()) return now.isAfter(sk)
+    }
     val sunset = WeatherRepository.state.value?.sunset ?: return false
     if (sunset.toLocalDate() != LocalDate.now()) return false
     return LocalDateTime.now().isAfter(sunset)
@@ -200,57 +211,100 @@ private fun isAfterSunset(): Boolean {
 
 // ------------------------------------------------------------------ clock
 
-/** Small one-line clock shown above or below the camera. */
+/** Today's holiday / Rosh Chodesh and this week's parsha, e.g. "Chanukah · Parshas Vayeshev". */
+private fun todayExtras(all: Map<String, List<HolidayItem>>, hebrew: Boolean): String {
+    val today = LocalDate.now()
+    val ym = YearMonth.from(today)
+    val items = all[ym.toString()].orEmpty() + all[ym.plusMonths(1).toString()].orEmpty()
+    val out = mutableListOf<String>()
+    items.filter { it.date == today && (it.category == "holiday" || it.category == "roshchodesh") }.forEach {
+        out += if (hebrew && it.hebrew.isNotBlank()) it.hebrew else it.title
+    }
+    items.firstOrNull { it.category == "parashat" && !it.date.isBefore(today) && it.date.isBefore(today.plusDays(7)) }?.let { p ->
+        out += if (hebrew && p.hebrew.isNotBlank()) p.hebrew else "Parshas " + p.title.removePrefix("Parashat ")
+    }
+    return out.distinct().joinToString(" \u00B7 ")
+}
+
+@Composable
+private fun VBar() {
+    Box(Modifier.padding(horizontal = 10.dp).width(1.dp).height(34.dp).background(Palette.Stroke))
+}
+
+/**
+ * Clock bar above or below the camera: time | date + Hebrew date (+ parsha / holiday) | zmanim
+ * placed "next to the time" | small weather (if the weather card is hidden) | settings.
+ */
 @Composable
 fun ClockBar(s: AppSettings, updateReady: Boolean, setupIncomplete: Boolean, onOpenSettings: () -> Unit) {
     val now = rememberNow()
     val date = Date(now)
     val weather by WeatherRepository.state.collectAsState()
+    val months by HebcalMonth.data.collectAsState()
+    val zst by DailyZmanim.state.collectAsState()
+    val minute = now / 60_000
+    val afterSunset = remember(minute, zst.day) { isAfterSunset(zst.day) }
+    val hebDate = remember(minute, afterSunset, s.hebrewDateHebrew) {
+        if (s.hebrewDateHebrew) HebrewDate.formatHebrew(now, afterSunset) else HebrewDate.format(now, afterSunset)
+    }
+    val extras = remember(months, minute / 10, s.hebrewDateHebrew) { todayExtras(months, s.hebrewDateHebrew) }
     Row(
         Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(16.dp))
             .background(Palette.Card)
-            .padding(start = 16.dp, end = 4.dp),
+            .padding(start = 14.dp, end = 2.dp, top = 3.dp, bottom = 3.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Text(
-            SimpleDateFormat(timePattern(s), Locale.getDefault()).format(date),
-            color = Palette.Text, fontSize = 26.sp, fontWeight = FontWeight.Light
-        )
-        if (!s.use24h) {
+        Row(verticalAlignment = Alignment.Bottom) {
             Text(
-                SimpleDateFormat("a", Locale.getDefault()).format(date),
-                color = Palette.TextDim, fontSize = 13.sp, modifier = Modifier.padding(start = 4.dp, top = 6.dp)
+                SimpleDateFormat(timePattern(s), Locale.getDefault()).format(date),
+                color = Palette.Text, fontSize = 32.sp, lineHeight = 34.sp, fontWeight = FontWeight.Light, maxLines = 1
             )
+            if (!s.use24h) {
+                Text(
+                    SimpleDateFormat("a", Locale.US).format(date),
+                    color = Palette.TextDim, fontSize = 13.sp, modifier = Modifier.padding(start = 3.dp, bottom = 5.dp)
+                )
+            }
         }
-        Spacer(Modifier.width(16.dp))
-        Text(
-            SimpleDateFormat("EEEE, MMMM d", Locale.getDefault()).format(date),
-            color = Palette.TextDim, fontSize = 16.sp, maxLines = 1
-        )
-        if (s.showHebrewDate) {
+        VBar()
+        Column(Modifier.widthIn(max = 380.dp)) {
             Text(
-                "  \u00B7  " + HebrewDate.format(now, isAfterSunset()),
-                color = Palette.Accent, fontSize = 16.sp, maxLines = 1
+                SimpleDateFormat("EEEE, MMMM d", Locale.getDefault()).format(date),
+                color = Palette.Text, fontSize = 15.sp, lineHeight = 18.sp, maxLines = 1, overflow = TextOverflow.Ellipsis
             )
+            if (s.showHebrewDate) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(hebDate, color = Palette.Accent, fontSize = 15.sp, lineHeight = 18.sp, maxLines = 1)
+                    if (s.clockShowParsha && extras.isNotBlank()) {
+                        Text(
+                            "  \u00B7  $extras", color = Palette.TextDim, fontSize = 13.sp, lineHeight = 18.sp,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
         }
-        Spacer(Modifier.width(16.dp))
-        ZmanimClockItems(s, Modifier.weight(1f, fill = false))
-        Spacer(Modifier.weight(1f))
+        if (s.zFields.any { it.spot == ZSpot.CLOCK }) {
+            VBar()
+            ZmanimClockItems(s, Modifier.weight(1f))
+        } else {
+            Spacer(Modifier.weight(1f))
+        }
         val w = weather
         if (s.weatherPlacement == Placement.OFF && w != null) {
             Text(
                 "${WeatherRepository.describe(w.code, w.isDay).first} ${w.temp.roundToInt()}\u00B0",
-                color = Palette.Text, fontSize = 18.sp
+                color = Palette.Text, fontSize = 18.sp, modifier = Modifier.padding(start = 8.dp)
             )
         }
         if (updateReady) {
             Text(
-                "Update ready",
+                "Update",
                 color = Color(0xFF00131F), fontSize = 12.sp, fontWeight = FontWeight.Bold,
                 modifier = Modifier
-                    .padding(start = 10.dp)
+                    .padding(start = 8.dp)
                     .clip(RoundedCornerShape(50))
                     .background(Palette.Good)
                     .clickable { onOpenSettings() }
@@ -430,7 +484,7 @@ private fun DailyRow(w: Weather, count: Int) {
 
 // ------------------------------------------------------------------ month calendar with Hebrew dates
 
-private data class MonthCell(val date: LocalDate, val hDay: Int, val hMonth: String)
+private data class MonthCell(val date: LocalDate, val hDay: Int, val hMonth: String, val hMonthHe: String)
 
 private fun buildCells(ym: YearMonth): List<MonthCell?> {
     val out = ArrayList<MonthCell?>()
@@ -438,7 +492,7 @@ private fun buildCells(ym: YearMonth): List<MonthCell?> {
     for (d in 1..ym.lengthOfMonth()) {
         val date = ym.atDay(d)
         val p = HebrewDate.partsOf(date)
-        out.add(MonthCell(date, p.day, p.monthName))
+        out.add(MonthCell(date, p.day, p.monthName, p.monthHe))
     }
     while (out.size % 7 != 0) out.add(null)
     return out
@@ -469,10 +523,23 @@ fun MonthCalendarCard(s: AppSettings, compact: Boolean, modifier: Modifier) {
     var eventDays by remember { mutableStateOf<Set<LocalDate>>(emptySet()) }
     LaunchedEffect(shown, s.calendarIds, today) { eventDays = CalendarRepository.eventDays(context, shown, s.calendarIds) }
     val cells = remember(shown) { buildCells(shown) }
-    val hebrewHeader = remember(shown) { HebrewDate.monthRange(shown) }
+    val hebrewHeader = remember(shown, s.hebrewDateHebrew) {
+        if (s.hebrewDateHebrew) HebrewDate.monthRangeHebrew(shown) else HebrewDate.monthRange(shown)
+    }
+    // When the clock bar already shows today's date, the month title is repeated information:
+    // hide it while showing the current month. Tapping the weekday row brings it back for a minute.
+    var expanded by remember { mutableStateOf(false) }
+    LaunchedEffect(expanded) {
+        if (expanded) {
+            delay(60_000)
+            expanded = false
+        }
+    }
+    val dateInClock = s.clockPlacement != ClockPlacement.OFF && s.layout == LayoutMode.SIDE_PANEL
+    val slim = s.monthCompactHeader && dateInClock && shown == thisMonth && !expanded
 
-    PanelCard(modifier, padding = if (compact) 10.dp else 14.dp) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+    PanelCard(modifier, padding = if (compact) 8.dp else 12.dp) {
+        if (!slim) Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text(
                     shown.month.getDisplayName(TextStyle.FULL, Locale.getDefault()) + " " + shown.year,
@@ -484,8 +551,8 @@ fun MonthCalendarCard(s: AppSettings, compact: Boolean, modifier: Modifier) {
             if (shown != thisMonth) NavText("Today") { shown = thisMonth }
             NavText("\u203A") { shown = shown.plusMonths(1) }
         }
-        Spacer(Modifier.height(4.dp))
-        Row(Modifier.fillMaxWidth()) {
+        if (!slim) Spacer(Modifier.height(4.dp))
+        Row(Modifier.fillMaxWidth().clickable { expanded = !expanded }) {
             val order = listOf(DayOfWeek.SUNDAY, DayOfWeek.MONDAY, DayOfWeek.TUESDAY, DayOfWeek.WEDNESDAY,
                 DayOfWeek.THURSDAY, DayOfWeek.FRIDAY, DayOfWeek.SATURDAY)
             order.forEach { dow ->
@@ -498,7 +565,7 @@ fun MonthCalendarCard(s: AppSettings, compact: Boolean, modifier: Modifier) {
         }
         Column(if (compact) Modifier.weight(1f) else Modifier) {
             cells.chunked(7).forEach { week ->
-                Row(Modifier.fillMaxWidth().then(if (compact) Modifier.weight(1f) else Modifier.height(46.dp))) {
+                Row(Modifier.fillMaxWidth().then(if (compact) Modifier.weight(1f) else Modifier.height(42.dp))) {
                     week.forEachIndexed { col, cell ->
                         DayCell(
                             cell = cell,
@@ -513,7 +580,7 @@ fun MonthCalendarCard(s: AppSettings, compact: Boolean, modifier: Modifier) {
                 }
             }
         }
-        if (!compact && s.monthShowList) HolidayList(items, today)
+        if (!compact && s.monthShowList) HolidayList(items, today, s)
     }
 }
 
@@ -567,6 +634,7 @@ private fun DayCell(
                     )
                     Text(
                         when {
+                            cell.hDay == 1 && hebrewLetters -> cell.hMonthHe
                             cell.hDay == 1 -> cell.hMonth.take(5)
                             hebrewLetters -> HebrewDate.gematria(cell.hDay)
                             else -> "${cell.hDay}"
@@ -593,25 +661,29 @@ private fun Dot(color: Color) {
 
 /** This month's upcoming holidays, Rosh Chodesh, next candle lighting, havdalah and parsha. */
 @Composable
-private fun HolidayList(items: List<HolidayItem>, today: LocalDate) {
+private fun HolidayList(items: List<HolidayItem>, today: LocalDate, s: AppSettings) {
     val shown = mutableListOf<HolidayItem>()
     val seen = mutableSetOf<String>()
+    // Skip what is already on screen elsewhere.
+    val parshaInClock = s.clockShowParsha && s.showHebrewDate && s.clockPlacement != ClockPlacement.OFF
     for (h in items) {
         if (h.date.isBefore(today)) continue
         when (h.category) {
-            "candles", "havdalah", "parashat" -> if (seen.add(h.category)) shown += h
+            "candles", "havdalah" -> if (s.monthListCandles && seen.add(h.category)) shown += h
+            "parashat" -> if (!parshaInClock && seen.add(h.category)) shown += h
             "holiday", "roshchodesh" -> shown += h
         }
         if (shown.size >= 7) break
     }
     if (shown.isEmpty()) return
-    Spacer(Modifier.height(8.dp))
+    Spacer(Modifier.height(6.dp))
     val fmt = DateTimeFormatter.ofPattern("EEE d", Locale.getDefault())
     shown.forEach { h ->
         Row(Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
             Text(h.date.format(fmt), color = Palette.TextDim, fontSize = 12.sp, modifier = Modifier.width(52.dp))
             Text(
-                h.title, color = if (h.major) Palette.Accent2 else Palette.Text, fontSize = 13.sp,
+                if (s.hebrewDateHebrew && h.hebrew.isNotBlank()) h.hebrew else h.title,
+                color = if (h.major) Palette.Accent2 else Palette.Text, fontSize = 13.sp,
                 maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f)
             )
         }
