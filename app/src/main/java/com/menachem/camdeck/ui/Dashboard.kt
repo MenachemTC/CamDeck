@@ -103,7 +103,11 @@ fun Dashboard(activity: MainActivity, settings: AppSettings, onOpenSettings: () 
             (settings.showWidgets && settings.widgets.isNotEmpty()))
 
     BoxWithConstraints(Modifier.fillMaxSize().background(Palette.Bg)) {
+        // Read the constraints here; nested Row/Column scopes can't see BoxWithConstraints' receiver.
+        val boxWidth = maxWidth
         val landscape = maxWidth >= maxHeight
+        val panelWidth = boxWidth * (settings.panelWidthPct.coerceIn(20, 50) / 100f)
+        val portraitCameraHeight = boxWidth * 0.66f
         if (!showPanel) {
             CameraArea(
                 cams, focusedId, { focusedId = it }, settings, landscape, onOpenSettings,
@@ -114,7 +118,6 @@ fun Dashboard(activity: MainActivity, settings: AppSettings, onOpenSettings: () 
             }
             GearButton(setupIncomplete, onOpenSettings, Modifier.align(Alignment.TopEnd).padding(8.dp).alpha(0.35f))
         } else if (landscape) {
-            val panelWidth = maxWidth * (settings.panelWidthPct.coerceIn(20, 50) / 100f)
             Row(Modifier.fillMaxSize().padding(10.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 if (settings.panelSide == PanelSide.LEFT) {
                     SidePanel(activity, settings, setupIncomplete, onOpenSettings, Modifier.width(panelWidth).fillMaxHeight())
@@ -128,7 +131,7 @@ fun Dashboard(activity: MainActivity, settings: AppSettings, onOpenSettings: () 
             Column(Modifier.fillMaxSize().padding(10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 CameraArea(
                     cams, focusedId, { focusedId = it }, settings, false, onOpenSettings,
-                    Modifier.fillMaxWidth().height(maxWidth * 0.66f)
+                    Modifier.fillMaxWidth().height(portraitCameraHeight)
                 )
                 SidePanel(activity, settings, setupIncomplete, onOpenSettings, Modifier.fillMaxWidth().weight(1f))
             }
