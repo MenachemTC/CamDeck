@@ -87,7 +87,7 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
 
     // Video engines (open source, not rebuilt here)
-    implementation("org.videolan.android:libvlc-all:3.6.3")          // LGPL-2.1
+    implementation("org.videolan.android:libvlc-all:3.6.0")          // LGPL-2.1
     implementation("androidx.media3:media3-exoplayer:1.8.0")         // Apache-2.0
     implementation("androidx.media3:media3-exoplayer-rtsp:1.8.0")
     implementation("androidx.media3:media3-ui:1.8.0")

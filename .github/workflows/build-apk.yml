@@ -65,7 +65,7 @@ jobs:
           # Empty secrets fall back to the defaults in app/build.gradle.kts
           [ -z "$CAMDECK_STORE_PASSWORD" ] && unset CAMDECK_STORE_PASSWORD
           [ -z "$CAMDECK_KEY_PASSWORD" ] && unset CAMDECK_KEY_PASSWORD
-          gradle --no-daemon --stacktrace :app:assembleRelease 2>&1 | tee build.log
+          gradle --no-daemon :app:assembleRelease 2>&1 | tee build.log
           cp app/build/outputs/apk/release/app-release.apk "CamDeck-1.0.${{ github.run_number }}.apk"
           ls -la CamDeck-*.apk
 
@@ -84,23 +84,20 @@ jobs:
             --title "CamDeck 1.0.${{ github.run_number }}" \
             --notes "Automated build from commit ${{ github.sha }}. Install the APK on the tablet (same signing key every build, so it updates in place)."
 
-      - name: Open an issue with the build errors
+      - name: Show build errors at the top of the run page
         if: failure()
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           touch build.log
           {
-            echo "Build failed for commit ${{ github.sha }} (run ${{ github.run_number }})."
+            echo "## ❌ Build failed"
             echo
-            echo "### Compiler / Gradle errors"
+            echo "### Errors (lines starting with e:, error:, and Gradle's 'What went wrong')"
             echo '```'
-            grep -E "^e: |error:|What went wrong|Could not|FAILURE|> " build.log | head -n 120 || true
+            grep -E "^e: |error:|ERROR:|What went wrong|Could not (find|resolve)|> " build.log | grep -v "^\s*at " | head -n 80 || true
             echo '```'
             echo
-            echo "### Last 150 lines"
+            echo "### 'What went wrong' block"
             echo '```'
-            tail -n 150 build.log
+            sed -n '/What went wrong/,/Try:/p' build.log | head -n 60 || true
             echo '```'
-          } > issue.md
-          gh issue create --title "Build failed: run ${{ github.run_number }}" --body-file issue.md
+          } >> "$GITHUB_STEP_SUMMARY"
