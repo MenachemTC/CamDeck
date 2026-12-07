@@ -91,7 +91,7 @@ private enum class Section(val title: String, val icon: String) {
     CAMERAS("Cameras", "\uD83D\uDCF9"),
     DISPLAY("Display", "\uD83D\uDDA5\uFE0F"),
     INFO("Weather & calendar", "\u26C5"),
-    ZMANIM("MyZmanim", "\uD83D\uDD6F\uFE0F"),
+    ZMANIM("Zmanim", "\uD83D\uDD6F\uFE0F"),
     WIDGETS("Widgets", "\uD83E\uDDE9"),
     KIOSK("Always on", "\uD83D\uDD12"),
     UPDATES("Updates", "\u2B06\uFE0F"),
@@ -155,7 +155,7 @@ fun SettingsScreen(activity: MainActivity, settings: AppSettings, onClose: () ->
                 Section.CAMERAS -> CamerasSection(settings)
                 Section.DISPLAY -> DisplaySection(settings)
                 Section.INFO -> InfoSection(activity, settings)
-                Section.ZMANIM -> MyZmanimSettings(settings)
+                Section.ZMANIM -> ZmanimSettings(settings)
                 Section.WIDGETS -> WidgetsSection(activity, settings)
                 Section.KIOSK -> KioskSection(activity, settings)
                 Section.UPDATES -> UpdatesSection(activity, settings)
@@ -368,8 +368,25 @@ private fun DisplaySection(s: AppSettings) {
         SliderRow("Height of cards above/below the camera", s.stripHeightDp, 120..400, 10, { "$it dp" }) { v ->
             Prefs.update { it.copy(stripHeightDp = v) }
         }
-        Hint("Choose where each card goes in Weather & calendar and in Widgets.")
+        Hint("Choose where each card goes in Weather & calendar, Zmanim and Widgets.")
         ChoiceRow("Orientation", OrientationMode.entries.map { it to it.label }, s.orientation) { v -> Prefs.update { it.copy(orientation = v) } }
+    }
+    SectionHeader("Card sizes", "Height in the side panel (Auto = as tall as the content) and relative width when above/below the camera.")
+    SettingsCard {
+        SIZED_CARDS.forEachIndexed { i, (key, name) ->
+            if (i > 0) ThinDivider()
+            Text(name, color = Palette.Text, fontSize = 16.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(top = 6.dp))
+            SliderRow("Height in side panel", s.cardHeights[key] ?: 0, 0..700, 20, { if (it == 0) "Auto" else "$it dp" }) { v ->
+                Prefs.update { st -> st.copy(cardHeights = if (v == 0) st.cardHeights - key else st.cardHeights + (key to v)) }
+            }
+            SliderRow("Width above/below the camera", s.cardWidths[key] ?: defaultWidth(key), 3..40, 1, { "\u00D7" + String.format(java.util.Locale.US, "%.1f", it / 10f) }) { v ->
+                Prefs.update { st -> st.copy(cardWidths = st.cardWidths + (key to v)) }
+            }
+        }
+        ThinDivider()
+        OutlinedButton(onClick = { Prefs.update { it.copy(cardHeights = emptyMap(), cardWidths = emptyMap()) } }, modifier = Modifier.padding(vertical = 8.dp)) {
+            Text("Reset all card sizes")
+        }
     }
     SettingsCard {
         ChoiceRow("Clock", ClockPlacement.entries.map { it to it.label }, s.clockPlacement) { v -> Prefs.update { it.copy(clockPlacement = v) } }
@@ -466,6 +483,9 @@ private fun InfoSection(activity: MainActivity, s: AppSettings) {
     SettingsCard {
         SwitchRow("Hebrew day numbers in letters", "Shows \u05D6\u05F3 instead of 7. The first of each Hebrew month shows its name.", s.hebrewLetters) { v ->
             Prefs.update { it.copy(hebrewLetters = v) }
+        }
+        SwitchRow("List upcoming days under the calendar", "Holidays, Rosh Chodesh, candle lighting and parsha below the month grid.", s.monthShowList) { v ->
+            Prefs.update { it.copy(monthShowList = v) }
         }
         Hint("Holidays, Rosh Chodesh, candle lighting and the parsha come from Hebcal for your location. A location in Israel switches to the Israeli schedule automatically. Purple dot: holiday \u00B7 blue: Rosh Chodesh \u00B7 green: your own events.")
         ChoiceRow("Candle lighting before sunset", listOf(18 to "18 min", 20 to "20 min", 22 to "22 min", 30 to "30 min", 40 to "40 min"), s.candleMinutes) { v ->
@@ -826,9 +846,9 @@ private fun BackupSection(activity: MainActivity, s: AppSettings) {
     var importText by remember { mutableStateOf("") }
     SectionHeader("Backup", "Save your cameras and layout so a reinstall or a second tablet takes seconds.")
     SettingsCard {
-        Hint("The export includes your stream URLs (and their tokens), but not the GitHub token or the MyZmanim key. Keep it private.")
+        Hint("The export includes your stream URLs (and their tokens), but not the GitHub token. Keep it private.")
         OutlinedButton(onClick = {
-            val json = s.copy(widgets = emptyList(), updateToken = "", mzKey = "").toJson().toString(2)
+            val json = s.copy(widgets = emptyList(), updateToken = "").toJson().toString(2)
             val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, json)
             KioskHelper.openExternal(activity, Intent.createChooser(send, "Export CamDeck settings"))
         }) { Text("Export settings") }
@@ -841,7 +861,7 @@ private fun BackupSection(activity: MainActivity, s: AppSettings) {
         Button(onClick = {
             try {
                 val parsed = AppSettings.fromJson(JSONObject(importText))
-                Prefs.update { cur -> parsed.copy(widgets = cur.widgets, updateToken = cur.updateToken, mzKey = parsed.mzKey.ifBlank { cur.mzKey }) }
+                Prefs.update { cur -> parsed.copy(widgets = cur.widgets, updateToken = cur.updateToken) }
                 importText = ""
                 Toast.makeText(activity, "Settings imported", Toast.LENGTH_SHORT).show()
             } catch (e: Exception) {
@@ -858,8 +878,8 @@ private fun AboutSection() {
     SectionHeader("About CamDeck", "Version ${BuildConfig.VERSION_NAME}")
     SettingsCard {
         Hint("Video: libVLC (VideoLAN, LGPL-2.1) and Media3 ExoPlayer (Google, Apache-2.0), used as published libraries.")
-        Hint("Weather: Open-Meteo.com (CC BY 4.0). Jewish calendar: Hebcal.com (CC BY 4.0) and Android ICU for Hebrew dates.")
-        Hint("No ads, no analytics. Network traffic: your camera streams, Open-Meteo, Hebcal, MyZmanim (only if you set it up), and GitHub when checking for updates.")
+        Hint("Weather: Open-Meteo.com (CC BY 4.0). Jewish calendar and zmanim: Hebcal.com (CC BY 4.0), Chabad.org zmanim, and Android ICU for Hebrew dates.")
+        Hint("No ads, no analytics. Network traffic: your camera streams, Open-Meteo, Hebcal, Chabad.org (zmanim), and GitHub when checking for updates.")
     }
     Box(Modifier.fillMaxWidth())
 }
