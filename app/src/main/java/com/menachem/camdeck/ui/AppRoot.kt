@@ -11,7 +11,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -22,6 +21,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -32,14 +32,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.input.pointer.PointerEventPass
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
-import androidx.compose.runtime.collectAsState
 import com.menachem.camdeck.data.Prefs
 import kotlinx.coroutines.delay
 
@@ -48,31 +45,20 @@ fun AppRoot(activity: MainActivity) {
     val settings by Prefs.settings.collectAsState()
     var screen by rememberSaveable { mutableStateOf("dash") }
     var askPin by remember { mutableStateOf(false) }
-    var lastTouch by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
 
     Box(
         Modifier
             .fillMaxSize()
             .background(Palette.Bg)
-            .pointerInput(Unit) {
-                awaitPointerEventScope {
-                    while (true) {
-                        awaitPointerEvent(PointerEventPass.Initial)
-                        lastTouch = SystemClock.elapsedRealtime()
-                    }
-                }
-            }
+            .trackTouches()
     ) {
         when (screen) {
             "settings" -> {
                 BackHandler { screen = "dash" }
-                // Kiosk safety: settings close themselves after 3 idle minutes.
-                LaunchedEffect(Unit) {
-                    while (true) {
-                        delay(10_000)
-                        if (SystemClock.elapsedRealtime() - lastTouch > 180_000) screen = "dash"
-                    }
-                }
+                // Back to the main screen when idle (Settings \u2192 Always on). Settings get at least
+                // 2 minutes, since typing on the keyboard doesn't count as touching the screen.
+                // With the timer off, 10 minutes is still the safety limit for a wall display.
+                ReturnWhenIdle(if (settings.homeReturnSec > 0) settings.homeReturnSec else 600, minSeconds = 120) { screen = "dash" }
                 SettingsScreen(activity, settings, onClose = { screen = "dash" })
             }
             else -> Dashboard(
@@ -82,6 +68,7 @@ fun AppRoot(activity: MainActivity) {
             )
         }
         if (askPin) {
+            ReturnWhenIdle(60) { askPin = false }
             PinDialog(
                 expected = settings.pin,
                 onSuccess = { askPin = false; screen = "settings" },
@@ -125,7 +112,7 @@ fun PinDialog(expected: String, onSuccess: () -> Unit, onDismiss: () -> Unit) {
     }
 
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-        Surface(shape = RoundedCornerShape(28.dp), color = Palette.Surface, modifier = Modifier.width(340.dp)) {
+        Surface(shape = RoundedCornerShape(28.dp), color = Palette.Surface, modifier = Modifier.width(340.dp).trackTouches()) {
             Column(
                 Modifier.padding(24.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -142,15 +129,15 @@ fun PinDialog(expected: String, onSuccess: () -> Unit, onDismiss: () -> Unit) {
                     }
                 }
                 Spacer(Modifier.height(4.dp))
-                val rows = listOf(listOf("1", "2", "3"), listOf("4", "5", "6"), listOf("7", "8", "9"), listOf("✕", "0", "⌫"))
+                val rows = listOf(listOf("1", "2", "3"), listOf("4", "5", "6"), listOf("7", "8", "9"), listOf("\u2715", "0", "\u232B"))
                 rows.forEach { row ->
                     Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
                         row.forEach { key ->
                             Surface(
                                 onClick = {
                                     when (key) {
-                                        "✕" -> onDismiss()
-                                        "⌫" -> entered = entered.dropLast(1)
+                                        "\u2715" -> onDismiss()
+                                        "\u232B" -> entered = entered.dropLast(1)
                                         else -> press(key)
                                     }
                                 },
