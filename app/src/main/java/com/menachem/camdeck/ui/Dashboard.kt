@@ -22,7 +22,6 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -60,12 +59,12 @@ import com.menachem.camdeck.data.AppSettings
 import com.menachem.camdeck.data.CameraConfig
 import com.menachem.camdeck.data.ClockPlacement
 import com.menachem.camdeck.data.LayoutMode
-import com.menachem.camdeck.data.MzSpot
 import com.menachem.camdeck.data.PanelSide
 import com.menachem.camdeck.data.Placement
 import com.menachem.camdeck.data.Prefs
+import com.menachem.camdeck.data.ZSpot
 import com.menachem.camdeck.info.CalendarRepository
-import com.menachem.camdeck.info.MyZmanimRepository
+import com.menachem.camdeck.info.DailyZmanim
 import com.menachem.camdeck.info.WeatherRepository
 import com.menachem.camdeck.info.ZmanimRepository
 import com.menachem.camdeck.kiosk.KioskHelper
@@ -110,26 +109,26 @@ fun Dashboard(activity: MainActivity, settings: AppSettings, onOpenSettings: () 
             delay(5 * 60_000L)
         }
     }
-    // MyZmanim: show the cached day at once, then refresh at start, every 3 hours, right after
-    // midnight, and when the network comes back. A failed refresh keeps the last good day on screen
-    // (marked as not updated) instead of blanking the card.
-    val mzWanted = settings.mzConfigured &&
-        (settings.mzPlacement != Placement.OFF || settings.mzFields.any { it.spot != MzSpot.CARD })
-    LaunchedEffect(settings.mzUser, settings.mzKey, settings.mzLocationId, mzWanted, online) {
-        if (!mzWanted) return@LaunchedEffect
-        MyZmanimRepository.loadCache(context)
+    // Daily zmanim: show the cached day at once, then refresh at start, every 6 hours, right after
+    // midnight, and when the network comes back. A failed refresh keeps the last good day on
+    // screen (marked as not updated) instead of blanking it.
+    val zWanted = settings.zFields.any {
+        it.spot == ZSpot.UNDER_FEED || it.spot == ZSpot.CLOCK || (it.spot == ZSpot.CARD && settings.zPlacement != Placement.OFF)
+    }
+    LaunchedEffect(settings.zSource, settings.zZip, settings.zCityId, settings.weatherLat, settings.weatherLon, zWanted, online) {
+        if (!zWanted) return@LaunchedEffect
+        DailyZmanim.loadCache(context)
         var lastOk = 0L
         var lastDate: LocalDate? = null
         while (true) {
             val today = LocalDate.now()
-            val due = lastDate != today || System.currentTimeMillis() - lastOk > 3 * 3600_000L
+            val due = lastDate != today || System.currentTimeMillis() - lastOk > 6 * 3600_000L
             if (due && online) {
-                if (MyZmanimRepository.refresh(context, Prefs.current)) {
+                if (DailyZmanim.refresh(context, Prefs.current)) {
                     lastOk = System.currentTimeMillis()
                     lastDate = today
                 }
             }
-            // Check every minute so a new day is picked up promptly; retry failures every 5 minutes.
             delay(if (lastDate == today) 60_000L else 5 * 60_000L)
         }
     }
@@ -154,7 +153,6 @@ fun Dashboard(activity: MainActivity, settings: AppSettings, onOpenSettings: () 
         !(KioskHelper.isDefaultHome(context) || KioskHelper.canDrawOverlays(context)) ||
             !KioskHelper.ignoresBatteryOptimizations(context)
     }
-    val mzCard = settings.mzConfigured && settings.mzPlacement != Placement.OFF
 
     BoxWithConstraints(Modifier.fillMaxSize().background(Palette.Bg)) {
         // Read constraints here; nested Row/Column scopes can't see BoxWithConstraints' receiver.
@@ -163,22 +161,17 @@ fun Dashboard(activity: MainActivity, settings: AppSettings, onOpenSettings: () 
         val panelWidth = boxWidth * (settings.panelWidthPct.coerceIn(20, 50) / 100f)
         val portraitCameraHeight = boxWidth * 0.62f
         val stripHeight = settings.stripHeightDp.coerceIn(100, 420).dp
-        val mzStripWidth = boxWidth * 0.34f
 
         if (settings.layout == LayoutMode.FULLSCREEN) {
             CameraArea(cams, focusedId, { focusedId = it }, settings, landscape, onOpenSettings, Modifier.fillMaxSize())
+            ZmanimUnderFeed(settings, Modifier.align(Alignment.BottomCenter).padding(10.dp), overlay = true)
             if (settings.clockPlacement != ClockPlacement.OFF) {
-                Column(
+                MiniClockOverlay(
+                    settings,
                     Modifier
-                        .align(if (settings.clockPlacement == ClockPlacement.TOP) Alignment.TopStart else Alignment.BottomEnd)
+                        .align(Alignment.TopStart)
                         .padding(16.dp)
-                ) {
-                    MiniClockOverlay(settings, Modifier)
-                    MyZmanimClockItems(
-                        settings,
-                        Modifier.padding(top = 4.dp).background(Color(0x99000000), RoundedCornerShape(10.dp)).padding(horizontal = 10.dp, vertical = 4.dp)
-                    )
-                }
+                )
             }
             GearButton(setupIncomplete, onOpenSettings, Modifier.align(Alignment.TopEnd).padding(8.dp).alpha(0.35f))
         } else {
@@ -187,44 +180,29 @@ fun Dashboard(activity: MainActivity, settings: AppSettings, onOpenSettings: () 
             val bottom = panelItems(settings, Placement.BOTTOM)
             val clockTop = settings.clockPlacement == ClockPlacement.TOP
             val clockBottom = settings.clockPlacement == ClockPlacement.BOTTOM
-            val mzSide = mzCard && settings.mzPlacement == Placement.SIDE
-            val mzTop = mzCard && settings.mzPlacement == Placement.TOP
-            val mzBottom = mzCard && settings.mzPlacement == Placement.BOTTOM
-            val hasSide = side.isNotEmpty() || mzSide
+            val hasSide = side.isNotEmpty()
 
             @Composable
             fun DashSideColumn(modifier: Modifier) {
-                Column(modifier, verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    if (mzSide) {
-                        MyZmanimCard(
-                            settings,
-                            if (side.isEmpty()) Modifier.fillMaxWidth().weight(1f) else Modifier.fillMaxWidth().heightIn(max = 320.dp)
-                        )
-                    }
-                    if (side.isNotEmpty()) SidePanel(activity, settings, side, Modifier.fillMaxWidth().weight(1f))
-                }
+                SidePanel(activity, settings, side, modifier)
             }
 
             @Composable
             fun DashStripRow(isTop: Boolean) {
-                val items = if (isTop) top else bottom
-                val withMz = if (isTop) mzTop else mzBottom
-                Row(Modifier.fillMaxWidth().height(stripHeight), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    if (items.isNotEmpty()) Strip(activity, settings, items, Modifier.weight(1f).fillMaxHeight())
-                    if (withMz) {
-                        MyZmanimCard(
-                            settings,
-                            if (items.isEmpty()) Modifier.weight(1f).fillMaxHeight() else Modifier.width(mzStripWidth).fillMaxHeight()
-                        )
-                    }
-                }
+                Strip(activity, settings, if (isTop) top else bottom, Modifier.fillMaxWidth().height(stripHeight))
             }
 
             @Composable
             fun DashClock() {
-                Column {
-                    ClockBar(settings, updateReady, setupIncomplete, onOpenSettings)
-                    MyZmanimClockItems(settings, Modifier.padding(start = 12.dp, top = 4.dp))
+                ClockBar(settings, updateReady, setupIncomplete, onOpenSettings)
+            }
+
+            /** The camera with the zmanim row right under it. */
+            @Composable
+            fun DashCamera(isLandscape: Boolean, modifier: Modifier) {
+                Column(modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    CameraArea(cams, focusedId, { focusedId = it }, settings, isLandscape, onOpenSettings, Modifier.weight(1f).fillMaxWidth())
+                    ZmanimUnderFeed(settings, Modifier.fillMaxWidth())
                 }
             }
 
@@ -235,9 +213,9 @@ fun Dashboard(activity: MainActivity, settings: AppSettings, onOpenSettings: () 
                     }
                     Column(Modifier.weight(1f).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         if (clockTop) DashClock()
-                        if (top.isNotEmpty() || mzTop) DashStripRow(true)
-                        CameraArea(cams, focusedId, { focusedId = it }, settings, true, onOpenSettings, Modifier.weight(1f).fillMaxWidth())
-                        if (bottom.isNotEmpty() || mzBottom) DashStripRow(false)
+                        if (top.isNotEmpty()) DashStripRow(true)
+                        DashCamera(true, Modifier.weight(1f).fillMaxWidth())
+                        if (bottom.isNotEmpty()) DashStripRow(false)
                         if (clockBottom) DashClock()
                     }
                     if (hasSide && settings.panelSide == PanelSide.RIGHT) {
@@ -247,12 +225,12 @@ fun Dashboard(activity: MainActivity, settings: AppSettings, onOpenSettings: () 
             } else {
                 Column(Modifier.fillMaxSize().padding(10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     if (clockTop) DashClock()
-                    if (top.isNotEmpty() || mzTop) DashStripRow(true)
-                    CameraArea(
-                        cams, focusedId, { focusedId = it }, settings, false, onOpenSettings,
+                    if (top.isNotEmpty()) DashStripRow(true)
+                    DashCamera(
+                        false,
                         if (!hasSide) Modifier.fillMaxWidth().weight(1f) else Modifier.fillMaxWidth().height(portraitCameraHeight)
                     )
-                    if (bottom.isNotEmpty() || mzBottom) DashStripRow(false)
+                    if (bottom.isNotEmpty()) DashStripRow(false)
                     if (clockBottom) DashClock()
                     if (hasSide) DashSideColumn(Modifier.fillMaxWidth().weight(1f))
                 }

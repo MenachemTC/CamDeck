@@ -13,6 +13,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
@@ -80,8 +81,35 @@ sealed class PanelItem {
     data object Weather : PanelItem()
     data object Month : PanelItem()
     data object Agenda : PanelItem()
-    data object Zmanim : PanelItem()
+    data object Zmanim : PanelItem()      // Shabbos & Yom Tov (Hebcal)
+    data object Daily : PanelItem()       // daily zmanim card
     data class Widget(val slot: WidgetSlot) : PanelItem()
+}
+
+/** Key used for the per-card size settings. */
+val PanelItem.sizeKey: String
+    get() = when (this) {
+        PanelItem.Weather -> "weather"
+        PanelItem.Month -> "month"
+        PanelItem.Agenda -> "agenda"
+        PanelItem.Zmanim -> "shabbos"
+        PanelItem.Daily -> "zmanim"
+        is PanelItem.Widget -> "w${slot.id}"
+    }
+
+/** Cards that have size settings, with their names for the Settings screen. */
+val SIZED_CARDS = listOf(
+    "weather" to "Weather",
+    "month" to "Month calendar",
+    "agenda" to "Upcoming events",
+    "shabbos" to "Shabbos & Yom Tov",
+    "zmanim" to "Zmanim card",
+)
+
+fun defaultWidth(key: String): Int = when (key) {
+    "weather" -> 16
+    "month" -> 12
+    else -> 10
 }
 
 fun panelItems(s: AppSettings, where: Placement): List<PanelItem> {
@@ -90,41 +118,45 @@ fun panelItems(s: AppSettings, where: Placement): List<PanelItem> {
     if (s.monthPlacement == where) out += PanelItem.Month
     if (s.agendaPlacement == where) out += PanelItem.Agenda
     if (s.zmanimPlacement == where) out += PanelItem.Zmanim
+    if (s.zPlacement == where) out += PanelItem.Daily
     s.widgets.filter { it.placement == where }.forEach { out += PanelItem.Widget(it) }
     return out
 }
 
-/** Vertical, scrollable column of full-size cards beside the camera. */
+/**
+ * Vertical, scrollable column of cards beside the camera. A card with a height set in
+ * Settings → Display → Card sizes gets exactly that height and lays itself out to fit it.
+ */
 @Composable
 fun SidePanel(activity: MainActivity, settings: AppSettings, items: List<PanelItem>, modifier: Modifier) {
     Column(modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        items.forEach { item -> PanelItemView(activity, settings, item, compact = false, modifier = Modifier.fillMaxWidth()) }
-    }
-}
-
-/** Horizontal row of compact cards above or below the camera. */
-@Composable
-fun Strip(activity: MainActivity, settings: AppSettings, items: List<PanelItem>, modifier: Modifier) {
-    Row(modifier, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         items.forEach { item ->
-            PanelItemView(activity, settings, item, compact = true, modifier = Modifier.weight(stripWeight(item)).fillMaxHeight())
+            val h = if (item is PanelItem.Widget) 0 else settings.cardHeights[item.sizeKey] ?: 0
+            val mod = if (h > 0) Modifier.fillMaxWidth().height(h.dp) else Modifier.fillMaxWidth()
+            PanelItemView(activity, settings, item, compact = h > 0, modifier = mod)
         }
     }
 }
 
-private fun stripWeight(item: PanelItem): Float = when (item) {
-    PanelItem.Weather -> 1.8f
-    PanelItem.Month -> 1.2f
-    else -> 1f
+/** Horizontal row of compact cards above or below the camera. Widths are relative. */
+@Composable
+fun Strip(activity: MainActivity, settings: AppSettings, items: List<PanelItem>, modifier: Modifier) {
+    Row(modifier, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        items.forEach { item ->
+            val w = (settings.cardWidths[item.sizeKey] ?: defaultWidth(item.sizeKey)).coerceIn(3, 50)
+            PanelItemView(activity, settings, item, compact = true, modifier = Modifier.weight(w / 10f).fillMaxHeight())
+        }
+    }
 }
 
 @Composable
 fun PanelItemView(activity: MainActivity, settings: AppSettings, item: PanelItem, compact: Boolean, modifier: Modifier) {
     when (item) {
-        PanelItem.Weather -> WeatherCard(settings, compact, modifier)
+        PanelItem.Weather -> WeatherCard(settings, modifier)
         PanelItem.Month -> MonthCalendarCard(settings, compact, modifier)
         PanelItem.Agenda -> AgendaCard(compact, modifier)
-        PanelItem.Zmanim -> ZmanimCard(compact, modifier)
+        PanelItem.Zmanim -> ShabbosCard(compact, modifier)
+        PanelItem.Daily -> ZmanimCard(settings, modifier)
         is PanelItem.Widget -> WidgetCard(activity, settings, item.slot, compact, modifier)
     }
 }
@@ -203,6 +235,8 @@ fun ClockBar(s: AppSettings, updateReady: Boolean, setupIncomplete: Boolean, onO
                 color = Palette.Accent, fontSize = 16.sp, maxLines = 1
             )
         }
+        Spacer(Modifier.width(16.dp))
+        ZmanimClockItems(s, Modifier.weight(1f, fill = false))
         Spacer(Modifier.weight(1f))
         val w = weather
         if (s.weatherPlacement == Placement.OFF && w != null) {
@@ -250,7 +284,7 @@ fun MiniClockOverlay(s: AppSettings, modifier: Modifier) {
     }
 }
 
-// ------------------------------------------------------------------ weather (Pixel-style)
+// ------------------------------------------------------------------ weather (compact, dense)
 
 private fun weatherGradient(code: Int, isDay: Boolean): Brush {
     val colors = when {
@@ -268,74 +302,88 @@ private val OnSky = Color.White
 private val OnSkyDim = Color(0xD9FFFFFF)
 private val RainBlue = Color(0xFFBFE3FF)
 
+/**
+ * Weather card that packs as much as fits:
+ *  - always: icon, temperature, condition, high/low, feels-like, rain chance, sunset
+ *  - from ~110 dp tall: the next hours
+ *  - from ~190 dp tall: the next days in one row
+ * It measures its own space, so it works at any size in the side panel or above/below the camera.
+ */
 @Composable
-fun WeatherCard(s: AppSettings, compact: Boolean, modifier: Modifier) {
+fun WeatherCard(s: AppSettings, modifier: Modifier) {
     val weather by WeatherRepository.state.collectAsState()
     val error by WeatherRepository.error.collectAsState()
     val now = rememberNow()
     val w = weather
     if (w == null) {
-        PanelCard(modifier) {
-            Text("Weather", color = Palette.Text, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+        PanelCard(modifier, padding = 12.dp) {
+            Text("Weather", color = Palette.Text, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
             Text(
                 when {
                     s.weatherLat == null -> "Pick your town in Settings \u2192 Weather & calendar."
                     error != null -> "Weather unavailable right now."
                     else -> "Loading weather\u2026"
                 },
-                color = Palette.TextDim, fontSize = 14.sp
+                color = Palette.TextDim, fontSize = 13.sp
             )
         }
         return
     }
-    val shape = RoundedCornerShape(24.dp)
-    Column(
+    val shape = RoundedCornerShape(20.dp)
+    BoxWithConstraints(
         modifier
             .clip(shape)
             .background(weatherGradient(w.code, w.isDay), shape)
-            .padding(horizontal = 18.dp, vertical = if (compact) 12.dp else 16.dp)
     ) {
-        WeatherHeader(s, w, compact)
-        Spacer(Modifier.height(if (compact) 8.dp else 14.dp))
-        HourlyRow(s, w, count = if (compact) 8 else 6)
-        if (!compact) {
-            Spacer(Modifier.height(10.dp))
-            Box(Modifier.fillMaxWidth().height(1.dp).background(Color(0x33FFFFFF)))
-            Spacer(Modifier.height(6.dp))
-            DailyList(w)
-            val ageMin = ((now - w.fetchedAt) / 60_000).toInt()
-            Text(
-                (if (ageMin < 1) "Updated just now" else "Updated $ageMin min ago") + "  \u00B7  Open-Meteo",
-                color = if (ageMin > 120) Palette.Warn else Color(0x99FFFFFF),
-                fontSize = 10.sp, modifier = Modifier.padding(top = 6.dp)
-            )
+        val bounded = constraints.hasBoundedHeight
+        val showHours = !bounded || maxHeight >= 110.dp
+        val showDays = !bounded || maxHeight >= 190.dp
+        val hourCount = (maxWidth.value / 46f).toInt().coerceIn(4, 12)
+        val dayCount = (maxWidth.value / 52f).toInt().coerceIn(3, 7)
+        Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)) {
+            WeatherHeader(s, w)
+            if (showHours) {
+                Spacer(Modifier.height(6.dp))
+                HourlyRow(s, w, hourCount)
+            }
+            if (showDays) {
+                Spacer(Modifier.height(6.dp))
+                Box(Modifier.fillMaxWidth().height(1.dp).background(Color(0x33FFFFFF)))
+                Spacer(Modifier.height(4.dp))
+                DailyRow(w, dayCount)
+                val ageMin = ((now - w.fetchedAt) / 60_000).toInt()
+                if (ageMin > 60) {
+                    Text("Updated $ageMin min ago", color = Palette.Warn, fontSize = 10.sp)
+                }
+            }
         }
     }
 }
 
 @Composable
-private fun WeatherHeader(s: AppSettings, w: Weather, compact: Boolean) {
+private fun WeatherHeader(s: AppSettings, w: Weather) {
     val (icon, desc) = WeatherRepository.describe(w.code, w.isDay)
     val today = w.days.firstOrNull()
-    Row(verticalAlignment = Alignment.Top) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(icon, fontSize = 30.sp)
+        Spacer(Modifier.width(6.dp))
+        Text("${w.temp.roundToInt()}\u00B0", color = OnSky, fontSize = 36.sp, fontWeight = FontWeight.Light, lineHeight = 38.sp)
+        Spacer(Modifier.width(10.dp))
         Column(Modifier.weight(1f)) {
-            Text(
-                s.weatherPlace.substringBefore(",").ifBlank { "Weather" },
-                color = OnSkyDim, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis
-            )
-            Text(
-                "${w.temp.roundToInt()}\u00B0",
-                color = OnSky, fontSize = if (compact) 44.sp else 56.sp,
-                fontWeight = FontWeight.Light, lineHeight = if (compact) 46.sp else 58.sp
-            )
+            Text(desc, color = OnSky, fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            val hl = if (today != null) "H ${today.max.roundToInt()}\u00B0  L ${today.min.roundToInt()}\u00B0  \u00B7  " else ""
+            Text(hl + "Feels ${w.feelsLike.roundToInt()}\u00B0", color = OnSkyDim, fontSize = 12.sp, maxLines = 1)
         }
         Column(horizontalAlignment = Alignment.End) {
-            Text(icon, fontSize = if (compact) 32.sp else 40.sp)
-            Text(desc, color = OnSky, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-            if (today != null) {
-                Text("H:${today.max.roundToInt()}\u00B0  L:${today.min.roundToInt()}\u00B0", color = OnSkyDim, fontSize = 13.sp)
+            if (today != null && today.precipPct > 0) Text("\uD83D\uDCA7 ${today.precipPct}%", color = RainBlue, fontSize = 12.sp)
+            w.sunset?.let { ss ->
+                if (ss.toLocalDate() == LocalDate.now()) {
+                    Text(
+                        "\uD83C\uDF07 " + ss.format(DateTimeFormatter.ofPattern(if (s.use24h) "HH:mm" else "h:mm", Locale.US)),
+                        color = OnSkyDim, fontSize = 12.sp
+                    )
+                }
             }
-            if (!compact) Text("Feels like ${w.feelsLike.roundToInt()}\u00B0", color = OnSkyDim, fontSize = 12.sp)
         }
     }
 }
@@ -345,61 +393,38 @@ private fun HourlyRow(s: AppSettings, w: Weather, count: Int) {
     val nowHour = LocalDateTime.now().withMinute(0).withSecond(0).withNano(0)
     val hours = w.hours.filter { !it.time.isBefore(nowHour) }.take(count)
     if (hours.isEmpty()) return
-    val fmt = DateTimeFormatter.ofPattern(if (s.use24h) "HH:mm" else "h a", Locale.getDefault())
+    val fmt = DateTimeFormatter.ofPattern(if (s.use24h) "HH" else "ha", Locale.US)
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
         hours.forEachIndexed { i, h ->
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text(if (i == 0) "Now" else h.time.format(fmt), color = OnSkyDim, fontSize = 12.sp)
-                Text(WeatherRepository.describe(h.code, h.isDay).first, fontSize = 20.sp)
-                Text("${h.temp.roundToInt()}\u00B0", color = OnSky, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                Text(if (h.precipPct >= 20) "${h.precipPct}%" else " ", color = RainBlue, fontSize = 10.sp)
+                Text(if (i == 0) "Now" else h.time.format(fmt).lowercase(), color = OnSkyDim, fontSize = 10.sp)
+                Text(WeatherRepository.describe(h.code, h.isDay).first, fontSize = 15.sp)
+                Text("${h.temp.roundToInt()}\u00B0", color = OnSky, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                Text(if (h.precipPct >= 20) "${h.precipPct}%" else " ", color = RainBlue, fontSize = 9.sp)
             }
         }
     }
 }
 
 @Composable
-private fun DailyList(w: Weather) {
-    val days = w.days.take(6)
+private fun DailyRow(w: Weather, count: Int) {
+    val days = w.days.take(count)
     if (days.isEmpty()) return
-    val wMin = days.minOf { it.min }
-    val wMax = days.maxOf { it.max }
-    days.forEachIndexed { i, d ->
-        Row(Modifier.fillMaxWidth().padding(vertical = 3.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                if (i == 0) "Today" else d.date.dayOfWeek.getDisplayName(TextStyle.SHORT, Locale.getDefault()),
-                color = OnSky, fontSize = 14.sp, modifier = Modifier.width(50.dp)
-            )
-            Text(WeatherRepository.describe(d.code).first, fontSize = 18.sp, modifier = Modifier.width(30.dp))
-            Text(if (d.precipPct >= 20) "${d.precipPct}%" else "", color = RainBlue, fontSize = 11.sp, modifier = Modifier.width(34.dp))
-            Text("${d.min.roundToInt()}\u00B0", color = OnSkyDim, fontSize = 13.sp, textAlign = TextAlign.End, modifier = Modifier.width(32.dp))
-            TempBar(d.min, d.max, wMin, wMax, Modifier.weight(1f).padding(horizontal = 8.dp))
-            Text("${d.max.roundToInt()}\u00B0", color = OnSky, fontSize = 13.sp, modifier = Modifier.width(32.dp))
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+        days.forEachIndexed { i, d ->
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(
+                    if (i == 0) "Today" else d.date.dayOfWeek.getDisplayName(TextStyle.SHORT, Locale.getDefault()),
+                    color = OnSkyDim, fontSize = 10.sp
+                )
+                Text(WeatherRepository.describe(d.code).first, fontSize = 15.sp)
+                Row {
+                    Text("${d.max.roundToInt()}\u00B0", color = OnSky, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                    Text(" ${d.min.roundToInt()}\u00B0", color = OnSkyDim, fontSize = 11.sp)
+                }
+                Text(if (d.precipPct >= 20) "${d.precipPct}%" else " ", color = RainBlue, fontSize = 9.sp)
+            }
         }
-    }
-}
-
-/** Week-relative temperature range bar, like the Pixel weather forecast. */
-@Composable
-private fun TempBar(lo: Double, hi: Double, wMin: Double, wMax: Double, modifier: Modifier) {
-    val span = (wMax - wMin).takeIf { it > 0.1 } ?: 1.0
-    val start = ((lo - wMin) / span).toFloat().coerceIn(0f, 1f)
-    val end = ((hi - wMin) / span).toFloat().coerceIn(start, 1f)
-    Row(
-        modifier
-            .height(6.dp)
-            .clip(RoundedCornerShape(3.dp))
-            .background(Color(0x33FFFFFF))
-    ) {
-        if (start > 0.001f) Spacer(Modifier.weight(start))
-        Box(
-            Modifier
-                .weight((end - start).coerceAtLeast(0.03f))
-                .fillMaxHeight()
-                .clip(RoundedCornerShape(3.dp))
-                .background(Brush.horizontalGradient(listOf(Color(0xFF8FD3FF), Color(0xFFFFD27A))))
-        )
-        if (end < 0.999f) Spacer(Modifier.weight(1f - end))
     }
 }
 
@@ -488,7 +513,7 @@ fun MonthCalendarCard(s: AppSettings, compact: Boolean, modifier: Modifier) {
                 }
             }
         }
-        if (!compact) HolidayList(items, today)
+        if (!compact && s.monthShowList) HolidayList(items, today)
     }
 }
 
@@ -593,15 +618,15 @@ private fun HolidayList(items: List<HolidayItem>, today: LocalDate) {
     }
 }
 
-// ------------------------------------------------------------------ agenda, zmanim
+// ------------------------------------------------------------------ agenda, Shabbos times
 
 @Composable
 fun AgendaCard(compact: Boolean, modifier: Modifier) {
     val context = LocalContext.current
     val events by CalendarRepository.events.collectAsState()
-    PanelCard(modifier) {
-        Text("Coming up", color = Palette.Text, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
-        Spacer(Modifier.height(6.dp))
+    PanelCard(modifier, padding = 12.dp) {
+        Text("Coming up", color = Palette.Text, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+        Spacer(Modifier.height(4.dp))
         if (!CalendarRepository.hasPermission(context)) {
             Text("Allow calendar access in Settings \u2192 Weather & calendar.", color = Palette.TextDim, fontSize = 13.sp)
             return@PanelCard
@@ -610,14 +635,16 @@ fun AgendaCard(compact: Boolean, modifier: Modifier) {
             Text("Nothing scheduled.", color = Palette.TextDim, fontSize = 13.sp)
             return@PanelCard
         }
-        var lastHeader = ""
-        events.take(if (compact) 4 else 8).forEach { ev ->
-            val header = dayHeader(ev)
-            if (header != lastHeader) {
-                Text(header, color = Palette.Accent, fontSize = 12.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 4.dp))
-                lastHeader = header
+        Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
+            var lastHeader = ""
+            events.take(if (compact) 6 else 10).forEach { ev ->
+                val header = dayHeader(ev)
+                if (header != lastHeader) {
+                    Text(header, color = Palette.Accent, fontSize = 12.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 4.dp))
+                    lastHeader = header
+                }
+                EventRow(ev)
             }
-            EventRow(ev)
         }
     }
 }
@@ -662,22 +689,24 @@ private fun EventRow(ev: CalEvent) {
 }
 
 @Composable
-fun ZmanimCard(compact: Boolean, modifier: Modifier) {
+fun ShabbosCard(compact: Boolean, modifier: Modifier) {
     val items by ZmanimRepository.items.collectAsState()
-    PanelCard(modifier) {
-        Text("Shabbos & Yom Tov", color = Palette.Text, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
-        Spacer(Modifier.height(6.dp))
+    PanelCard(modifier, padding = 12.dp) {
+        Text("Shabbos & Yom Tov", color = Palette.Text, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+        Spacer(Modifier.height(4.dp))
         if (items.isEmpty()) {
             Text("Times appear once a location is set.", color = Palette.TextDim, fontSize = 13.sp)
         }
-        items.take(if (compact) 4 else 6).forEach { z ->
-            Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text(
-                    z.label, color = if (z.highlight) Palette.Text else Palette.TextDim, fontSize = 14.sp,
-                    modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis
-                )
-                if (z.value.isNotBlank()) {
-                    Text(z.value, color = if (z.highlight) Palette.Accent else Palette.TextDim, fontSize = 14.sp)
+        Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
+            items.take(if (compact) 5 else 8).forEach { z ->
+                Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text(
+                        z.label, color = if (z.highlight) Palette.Text else Palette.TextDim, fontSize = 14.sp,
+                        modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis
+                    )
+                    if (z.value.isNotBlank()) {
+                        Text(z.value, color = if (z.highlight) Palette.Accent else Palette.TextDim, fontSize = 14.sp)
+                    }
                 }
             }
         }
