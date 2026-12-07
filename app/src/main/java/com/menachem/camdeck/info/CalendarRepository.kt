@@ -12,6 +12,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.withContext
+import java.time.Instant
+import java.time.LocalDate
+import java.time.YearMonth
+import java.time.ZoneId
+import java.time.ZoneOffset
 
 data class CalEvent(
     val title: String,
@@ -24,7 +29,7 @@ data class CalEvent(
 
 data class CalInfo(val id: Long, val name: String, val account: String, val color: Int)
 
-/** Reads upcoming events from the tablet's calendar provider (Samsung Calendar, Google, etc.). Read-only. */
+/** Reads events from the tablet's calendar provider (Samsung Calendar, Google, etc.). Read-only. */
 object CalendarRepository {
     private val _events = MutableStateFlow<List<CalEvent>>(emptyList())
     val events: StateFlow<List<CalEvent>> = _events
@@ -80,7 +85,6 @@ object CalendarRepository {
                         color = c.getInt(4),
                         calendarName = c.getString(6) ?: "",
                     )
-                    // Hide events that already finished (all-day events end at UTC midnight).
                     if (ev.allDay || ev.end > now) out += ev
                 }
             }
@@ -88,5 +92,31 @@ object CalendarRepository {
             EventLog.log("Calendar", "Query failed: ${e.message}")
         }
         _events.value = out.take(40)
+    }
+
+    /** Days in a month that have at least one event (for dots on the month grid). */
+    suspend fun eventDays(context: Context, ym: YearMonth, ids: Set<Long>): Set<LocalDate> = withContext(Dispatchers.IO) {
+        if (!hasPermission(context)) return@withContext emptySet<LocalDate>()
+        val zone = ZoneId.systemDefault()
+        val start = ym.atDay(1).atStartOfDay(zone).toInstant().toEpochMilli()
+        val end = ym.atEndOfMonth().plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
+        val builder = CalendarContract.Instances.CONTENT_URI.buildUpon()
+        ContentUris.appendId(builder, start)
+        ContentUris.appendId(builder, end)
+        val out = mutableSetOf<LocalDate>()
+        try {
+            context.contentResolver.query(
+                builder.build(), arrayOf("begin", "allDay", "calendar_id"), null, null, null
+            )?.use { c ->
+                while (c.moveToNext()) {
+                    if (ids.isNotEmpty() && c.getLong(2) !in ids) continue
+                    val instant = Instant.ofEpochMilli(c.getLong(0))
+                    out += if (c.getInt(1) == 1) instant.atZone(ZoneOffset.UTC).toLocalDate() else instant.atZone(zone).toLocalDate()
+                }
+            }
+        } catch (e: Exception) {
+            EventLog.log("Calendar", "Month query failed: ${e.message}")
+        }
+        out
     }
 }
