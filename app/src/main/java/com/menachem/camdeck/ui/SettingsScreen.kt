@@ -365,10 +365,10 @@ private fun DisplaySection(s: AppSettings) {
         ChoiceRow("Layout", LayoutMode.entries.map { it to it.label }, s.layout) { v -> Prefs.update { it.copy(layout = v) } }
         ChoiceRow("Side panel", PanelSide.entries.map { it to it.label }, s.panelSide) { v -> Prefs.update { it.copy(panelSide = v) } }
         SliderRow("Side panel width", s.panelWidthPct, 20..45, 1, { "$it%" }) { v -> Prefs.update { it.copy(panelWidthPct = v) } }
-        SliderRow("Height of cards above/below the camera", s.stripHeightDp, 120..400, 10, { "$it dp" }) { v ->
+        SliderRow("Max height of cards above/below the camera", s.stripHeightDp, 120..400, 10, { "$it dp" }) { v ->
             Prefs.update { it.copy(stripHeightDp = v) }
         }
-        Hint("Choose where each card goes in Weather & calendar, Zmanim and Widgets.")
+        Hint("Cards above/below the camera are only as tall as their content, up to this height. Choose where each card goes in Weather & calendar, Zmanim and Widgets.")
         ChoiceRow("Orientation", OrientationMode.entries.map { it to it.label }, s.orientation) { v -> Prefs.update { it.copy(orientation = v) } }
     }
     SectionHeader("Card sizes", "Height in the side panel (Auto = as tall as the content) and relative width when above/below the camera.")
@@ -388,13 +388,21 @@ private fun DisplaySection(s: AppSettings) {
             Text("Reset all card sizes")
         }
     }
+    SectionHeader("Clock bar", "Time, date, Hebrew date, parsha, and any zmanim you put \"next to the time\".")
     SettingsCard {
         ChoiceRow("Clock", ClockPlacement.entries.map { it to it.label }, s.clockPlacement) { v -> Prefs.update { it.copy(clockPlacement = v) } }
         SwitchRow("24-hour time", null, s.use24h) { v -> Prefs.update { it.copy(use24h = v) } }
         SwitchRow("Show seconds", null, s.showSeconds) { v -> Prefs.update { it.copy(showSeconds = v) } }
-        SwitchRow("Hebrew date next to the clock", "Advances at sunset for the weather location.", s.showHebrewDate) { v ->
+        SwitchRow("Hebrew date next to the clock", "Advances at shkiah.", s.showHebrewDate) { v ->
             Prefs.update { it.copy(showHebrewDate = v) }
         }
+        SwitchRow("Hebrew date in Hebrew letters", "\u05D8\u05F4\u05D6 \u05DB\u05E1\u05DC\u05D5 \u05EA\u05E9\u05E4\u05F4\u05D6 instead of 16 Kislev 5787. Also used for holiday names.", s.hebrewDateHebrew) { v ->
+            Prefs.update { it.copy(hebrewDateHebrew = v) }
+        }
+        SwitchRow("Parsha and today's holiday next to the date", null, s.clockShowParsha) { v ->
+            Prefs.update { it.copy(clockShowParsha = v) }
+        }
+        Hint("Zmanim can sit in the clock bar too: Settings \u2192 Zmanim \u2192 \"All next to the time\".")
     }
     SettingsCard {
         SliderRow("Daytime brightness", s.dayBrightnessPct, 0..100, 5, { if (it == 0) "System" else "$it%" }) { v ->
@@ -484,8 +492,16 @@ private fun InfoSection(activity: MainActivity, s: AppSettings) {
         SwitchRow("Hebrew day numbers in letters", "Shows \u05D6\u05F3 instead of 7. The first of each Hebrew month shows its name.", s.hebrewLetters) { v ->
             Prefs.update { it.copy(hebrewLetters = v) }
         }
-        SwitchRow("List upcoming days under the calendar", "Holidays, Rosh Chodesh, candle lighting and parsha below the month grid.", s.monthShowList) { v ->
+        SwitchRow(
+            "Hide the month title when the clock shows the date",
+            "Saves a line. Tap the weekday row to show the title and month arrows for a minute.",
+            s.monthCompactHeader
+        ) { v -> Prefs.update { it.copy(monthCompactHeader = v) } }
+        SwitchRow("List upcoming days under the calendar", "Holidays and Rosh Chodesh below the month grid. The parsha is left out when the clock already shows it.", s.monthShowList) { v ->
             Prefs.update { it.copy(monthShowList = v) }
+        }
+        SwitchRow("Candle lighting & havdalah in that list", null, s.monthListCandles) { v ->
+            Prefs.update { it.copy(monthListCandles = v) }
         }
         Hint("Holidays, Rosh Chodesh, candle lighting and the parsha come from Hebcal for your location. A location in Israel switches to the Israeli schedule automatically. Purple dot: holiday \u00B7 blue: Rosh Chodesh \u00B7 green: your own events.")
         ChoiceRow("Candle lighting before sunset", listOf(18 to "18 min", 20 to "20 min", 22 to "22 min", 30 to "30 min", 40 to "40 min"), s.candleMinutes) { v ->
