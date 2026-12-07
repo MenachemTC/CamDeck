@@ -23,6 +23,7 @@ import org.json.JSONObject
 import java.io.File
 import java.io.IOException
 import java.net.HttpURLConnection
+import java.net.URI
 import java.net.URL
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -77,6 +78,9 @@ object UpdateManager {
     private fun versionFromTag(tag: String): Int =
         Regex("([0-9]+)[^0-9]*$").find(tag)?.groupValues?.get(1)?.toIntOrNull() ?: 0
 
+    private fun latestReleaseUrl(repo: String): String =
+        URI("https", API_HOST, "/repos/$repo/releases/latest", null).toString()
+
     private fun open(url: String, token: String, accept: String, follow: Boolean): HttpURLConnection {
         val c = URL(url).openConnection() as HttpURLConnection
         c.connectTimeout = 15_000
@@ -98,7 +102,7 @@ object UpdateManager {
         }
         if (!quiet) _state.value = State.Checking
         try {
-            val c = open("<scrubbed-url-domain>", s.updateToken, "application/vnd.github+json", true)
+            val c = open(latestReleaseUrl(repo), s.updateToken, "application/vnd.github+json", true)
             try {
                 val code = c.responseCode
                 if (code == 404) throw IOException(
