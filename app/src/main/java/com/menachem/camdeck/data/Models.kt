@@ -11,6 +11,13 @@ enum class PlayerEngine(val label: String) {
 
 enum class ScaleMode(val label: String) { FIT("Fit whole image"), FILL("Fill & crop") }
 
+/** Which video decoder a camera uses. */
+enum class DecoderMode(val label: String) {
+    AUTO("Auto (hardware; software if it keeps freezing)"),
+    HARDWARE("Hardware only"),
+    SOFTWARE("Software only")
+}
+
 enum class LayoutMode(val label: String) { SIDE_PANEL("Camera + cards"), FULLSCREEN("Camera only") }
 
 enum class PanelSide(val label: String) { RIGHT("Right"), LEFT("Left") }
@@ -36,6 +43,13 @@ enum class OrientationMode(val label: String) {
     AUTO("Follow rotation")
 }
 
+/** Where one MyZmanim value is shown. */
+enum class MzSpot(val label: String) {
+    CARD("MyZmanim card"),
+    CLOCK("Clock bar"),
+    BOTH("Card + clock bar")
+}
+
 internal inline fun <reified T : Enum<T>> enumOr(name: String?, default: T): T =
     try { if (name.isNullOrBlank()) default else enumValueOf<T>(name) } catch (_: Exception) { default }
 
@@ -51,12 +65,13 @@ data class CameraConfig(
     val audio: Boolean = false,
     val enabled: Boolean = true,
     val autoRtsp: Boolean = true,     // play rtsps:// links as rtsp:// (UniFi 7441 -> 7447)
+    val decoder: DecoderMode = DecoderMode.AUTO,
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("id", id).put("name", name).put("url", url).put("subUrl", subUrl)
         .put("engine", engine.name).put("tcp", tcp).put("latencyMs", latencyMs)
         .put("scale", scale.name).put("audio", audio).put("enabled", enabled)
-        .put("autoRtsp", autoRtsp)
+        .put("autoRtsp", autoRtsp).put("decoder", decoder.name)
 
     companion object {
         fun fromJson(o: JSONObject): CameraConfig {
@@ -73,6 +88,7 @@ data class CameraConfig(
                 audio = o.optBoolean("audio", d.audio),
                 enabled = o.optBoolean("enabled", d.enabled),
                 autoRtsp = o.optBoolean("autoRtsp", d.autoRtsp),
+                decoder = enumOr(o.optString("decoder"), d.decoder),
             )
         }
     }
@@ -80,11 +96,32 @@ data class CameraConfig(
 
 data class WidgetSlot(val id: Int, val heightDp: Int, val placement: Placement = Placement.SIDE)
 
+/**
+ * One value picked from the MyZmanim getDay response.
+ * [path] is the dotted JSON path, e.g. "Zman.ShemaGra" or "Time.Parsha".
+ */
+data class MzField(
+    val path: String,
+    val label: String,
+    val spot: MzSpot = MzSpot.CARD,
+) {
+    fun toJson(): JSONObject = JSONObject().put("path", path).put("label", label).put("spot", spot.name)
+
+    companion object {
+        fun fromJson(o: JSONObject): MzField? {
+            val p = o.optString("path", "")
+            if (p.isBlank()) return null
+            return MzField(p, o.optString("label", "").ifBlank { p.substringAfterLast('.') }, enumOr(o.optString("spot"), MzSpot.CARD))
+        }
+    }
+}
+
 data class AppSettings(
     val cameras: List<CameraConfig> = emptyList(),
     val stallTimeoutSec: Int = 15,
     val periodicRestartHours: Int = 0,
     val showCameraLabels: Boolean = true,
+    val freezeWarnSec: Int = 3,           // picture older than this = NOT LIVE
 
     val layout: LayoutMode = LayoutMode.SIDE_PANEL,
     val panelSide: PanelSide = PanelSide.RIGHT,
@@ -119,6 +156,17 @@ data class AppSettings(
     val zmanimPlacement: Placement = Placement.OFF,
     val candleMinutes: Int = 18,
 
+    // MyZmanim (paid API account from myzmanim.com; values chosen by the user)
+    val mzUser: String = "",
+    val mzKey: String = "",
+    val mzLocationId: String = "",
+    val mzLocationName: String = "",
+    val mzPlacement: Placement = Placement.OFF,
+    val mzTitle: String = "Zmanim",
+    val mzFields: List<MzField> = emptyList(),
+    val mzShowSeconds: Boolean = false,
+    val mzDimPast: Boolean = true,
+
     val widgets: List<WidgetSlot> = emptyList(),
     val widgetsInteractive: Boolean = false,   // locked: widgets are display-only
 
@@ -132,11 +180,13 @@ data class AppSettings(
     val updateToken: String = "",
     val autoUpdate: Boolean = false,
 ) {
+    val mzConfigured: Boolean get() = mzUser.isNotBlank() && mzKey.isNotBlank() && mzLocationId.isNotBlank()
+
     fun toJson(): JSONObject {
         val o = JSONObject()
         o.put("cameras", JSONArray().also { a -> cameras.forEach { a.put(it.toJson()) } })
         o.put("stallTimeoutSec", stallTimeoutSec).put("periodicRestartHours", periodicRestartHours)
-        o.put("showCameraLabels", showCameraLabels)
+        o.put("showCameraLabels", showCameraLabels).put("freezeWarnSec", freezeWarnSec)
         o.put("layout", layout.name).put("panelSide", panelSide.name).put("panelWidthPct", panelWidthPct)
         o.put("stripHeightDp", stripHeightDp).put("orientation", orientation.name)
         o.put("clockPlacement", clockPlacement.name).put("use24h", use24h)
@@ -152,6 +202,10 @@ data class AppSettings(
         o.put("calendarIds", JSONArray().also { a -> calendarIds.forEach { a.put(it) } })
         o.put("calendarDays", calendarDays)
         o.put("zmanimPlacement", zmanimPlacement.name).put("candleMinutes", candleMinutes)
+        o.put("mzUser", mzUser).put("mzKey", mzKey).put("mzLocationId", mzLocationId)
+        o.put("mzLocationName", mzLocationName).put("mzPlacement", mzPlacement.name).put("mzTitle", mzTitle)
+        o.put("mzFields", JSONArray().also { a -> mzFields.forEach { a.put(it.toJson()) } })
+        o.put("mzShowSeconds", mzShowSeconds).put("mzDimPast", mzDimPast)
         o.put("widgets", JSONArray().also { a ->
             widgets.forEach {
                 a.put(JSONObject().put("id", it.id).put("heightDp", it.heightDp).put("placement", it.placement.name))
@@ -183,11 +237,16 @@ data class AppSettings(
                     )
                 }
             }
+            val mzFields = mutableListOf<MzField>()
+            o.optJSONArray("mzFields")?.let { a ->
+                for (i in 0 until a.length()) a.optJSONObject(i)?.let { j -> MzField.fromJson(j)?.let { mzFields += it } }
+            }
             return AppSettings(
                 cameras = cams,
                 stallTimeoutSec = o.optInt("stallTimeoutSec", d.stallTimeoutSec),
                 periodicRestartHours = o.optInt("periodicRestartHours", d.periodicRestartHours),
                 showCameraLabels = o.optBoolean("showCameraLabels", d.showCameraLabels),
+                freezeWarnSec = o.optInt("freezeWarnSec", d.freezeWarnSec),
                 layout = enumOr(o.optString("layout"), d.layout),
                 panelSide = enumOr(o.optString("panelSide"), d.panelSide),
                 panelWidthPct = o.optInt("panelWidthPct", d.panelWidthPct),
@@ -214,6 +273,15 @@ data class AppSettings(
                 calendarDays = o.optInt("calendarDays", d.calendarDays),
                 zmanimPlacement = enumOr(o.optString("zmanimPlacement"), d.zmanimPlacement),
                 candleMinutes = o.optInt("candleMinutes", d.candleMinutes),
+                mzUser = o.optString("mzUser", d.mzUser),
+                mzKey = o.optString("mzKey", d.mzKey),
+                mzLocationId = o.optString("mzLocationId", d.mzLocationId),
+                mzLocationName = o.optString("mzLocationName", d.mzLocationName),
+                mzPlacement = enumOr(o.optString("mzPlacement"), d.mzPlacement),
+                mzTitle = o.optString("mzTitle", "").ifBlank { d.mzTitle },
+                mzFields = mzFields,
+                mzShowSeconds = o.optBoolean("mzShowSeconds", d.mzShowSeconds),
+                mzDimPast = o.optBoolean("mzDimPast", d.mzDimPast),
                 widgets = widgets,
                 widgetsInteractive = o.optBoolean("widgetsInteractive", d.widgetsInteractive),
                 pin = o.optString("pin", d.pin),
