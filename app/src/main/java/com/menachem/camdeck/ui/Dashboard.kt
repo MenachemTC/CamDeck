@@ -68,7 +68,6 @@ import com.menachem.camdeck.info.CalendarRepository
 import com.menachem.camdeck.info.DailyZmanim
 import com.menachem.camdeck.info.HebcalMonth
 import com.menachem.camdeck.info.WeatherRepository
-import com.menachem.camdeck.info.ZmanimRepository
 import com.menachem.camdeck.kiosk.KioskHelper
 import com.menachem.camdeck.player.CameraSession
 import com.menachem.camdeck.player.StreamState
@@ -89,6 +88,8 @@ fun Dashboard(activity: MainActivity, settings: AppSettings, onOpenSettings: () 
     val context = LocalContext.current
     val cams = settings.cameras.filter { it.enabled && it.url.isNotBlank() }
     var focusedId by remember { mutableStateOf<String?>(null) }
+    // One camera enlarged out of several: back to the normal view when nobody touches the screen.
+    if (focusedId != null) ReturnWhenIdle(settings.homeReturnSec) { focusedId = null }
     val online by NetworkMonitor.online.collectAsState()
 
     // Background refresh loops for the cards. Each loop is a separate coroutine on the main
@@ -100,13 +101,7 @@ fun Dashboard(activity: MainActivity, settings: AppSettings, onOpenSettings: () 
             delay(20 * 60_000L)
         }
     }
-    LaunchedEffect(settings.weatherLat, settings.weatherLon, settings.candleMinutes, settings.zmanimPlacement, online) {
-        while (true) {
-            if (settings.zmanimPlacement != Placement.OFF) ZmanimRepository.refresh(settings)
-            delay(6 * 3600_000L)
-        }
-    }
-    LaunchedEffect(settings.agendaPlacement, settings.calendarIds, settings.calendarDays) {
+    LaunchedEffect(settings.agendaPlacement, settings.calendarIds, settings.calendarDays, settings.customEvents) {
         while (true) {
             if (settings.agendaPlacement != Placement.OFF) CalendarRepository.refresh(context, settings)
             delay(5 * 60_000L)
@@ -135,10 +130,9 @@ fun Dashboard(activity: MainActivity, settings: AppSettings, onOpenSettings: () 
             delay(if (lastDate == today) 60_000L else 5 * 60_000L)
         }
     }
-    // Parsha / today's holiday next to the date: keep this month and next month of Hebcal data loaded
-    // even when the month calendar card is hidden.
-    LaunchedEffect(settings.clockShowParsha, settings.showHebrewDate, settings.weatherLat, settings.weatherLon, settings.candleMinutes, online) {
-        if (!settings.clockShowParsha || !settings.showHebrewDate) return@LaunchedEffect
+    // This month and next month of Hebcal data (parsha and holidays next to the date, the week's
+    // candle lighting / Shabbos-ends zmanim), loaded even when the month calendar card is hidden.
+    LaunchedEffect(settings.weatherLat, settings.weatherLon, settings.candleMinutes, online) {
         while (true) {
             val ym = YearMonth.now()
             HebcalMonth.load(ym, Prefs.current)

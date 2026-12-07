@@ -30,7 +30,8 @@ import java.util.TimeZone
  *    uses the weather location. Used automatically when Chabad.org fails or isn't set up.
  *
  * Both are mapped onto the same keys ("shkiah", "shma", ...) so the user's choice of which zmanim
- * to show keeps working whichever source answers.
+ * to show keeps working whichever source answers. Two more keys, "nextCandles" and
+ * "nextHavdalah", come from the week's Hebcal calendar (see HebcalMonth) and show all week.
  *
  * Host names are built from parts: the upload path replaces literal web addresses.
  *
@@ -69,12 +70,39 @@ object DailyZmanim {
         "minchaGedola" to ("Mincha Gedola" to "מנחה גדולה"),
         "minchaKetana" to ("Mincha Ketana" to "מנחה קטנה"),
         "plag" to ("Plag Hamincha" to "פלג המנחה"),
-        "candles" to ("Candle lighting" to "הדלקת נרות"),
+        "candles" to ("Candle lighting (today)" to "הדלקת נרות"),
         "shkiah" to ("Shkiah" to "שקיעה"),
         "tzeis" to ("Tzeis Hakochavim" to "צאת הכוכבים"),
-        "shabbosEnds" to ("Shabbos ends" to "מוצאי שבת"),
+        "shabbosEnds" to ("Shabbos ends (today)" to "מוצאי שבת"),
         "chatzosNight" to ("Chatzos (night)" to "חצות הלילה"),
+        "nextCandles" to ("Candle lighting" to "הדלקת נרות"),
+        "nextHavdalah" to ("Shabbos/Yom Tov ends" to "מוצאי שבת/יו\"ט"),
     )
+
+    /** One line under each zman in Settings, so it's clear how similar ones differ. */
+    val DESCRIPTIONS: Map<String, String> = mapOf(
+        "alos" to "Dawn",
+        "misheyakir" to "Earliest time for tallis and tefillin",
+        "netz" to "Sunrise",
+        "shmaMGA" to "Magen Avraham: the earlier, stricter time",
+        "shma" to "Gra / Baal HaTanya: the standard time",
+        "tefilaMGA" to "Magen Avraham: the earlier, stricter time",
+        "tefila" to "Gra / Baal HaTanya: the standard time",
+        "chatzos" to "Midday",
+        "minchaGedola" to "Earliest Mincha",
+        "minchaKetana" to "",
+        "plag" to "",
+        "candles" to "Only shows on Friday / Erev Yom Tov itself (Chabad.org)",
+        "shkiah" to "Sunset",
+        "tzeis" to "Nightfall",
+        "shabbosEnds" to "Only shows on Shabbos / Yom Tov itself (Chabad.org)",
+        "chatzosNight" to "Midnight",
+        "nextCandles" to "The coming Friday / Erev Yom Tov, shown all week (Hebcal, uses the minutes set above)",
+        "nextHavdalah" to "When the coming Shabbos / Yom Tov ends, shown all week (Hebcal)",
+    )
+
+    /** Keys that come from the week's Hebcal calendar instead of today's zmanim. */
+    val WEEKLY_KEYS = setOf("nextCandles", "nextHavdalah")
 
     private val CHABAD_KEYS = mapOf(
         "AlosHashachar" to "alos", "EarliestTefillin" to "misheyakir", "NetzHachamah" to "netz",
