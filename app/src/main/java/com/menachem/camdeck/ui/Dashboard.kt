@@ -3,6 +3,12 @@
 package com.menachem.camdeck.ui
 
 import android.view.ViewGroup
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -16,6 +22,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -53,19 +60,26 @@ import com.menachem.camdeck.data.AppSettings
 import com.menachem.camdeck.data.CameraConfig
 import com.menachem.camdeck.data.ClockPlacement
 import com.menachem.camdeck.data.LayoutMode
+import com.menachem.camdeck.data.MzSpot
 import com.menachem.camdeck.data.PanelSide
 import com.menachem.camdeck.data.Placement
 import com.menachem.camdeck.data.Prefs
 import com.menachem.camdeck.info.CalendarRepository
+import com.menachem.camdeck.info.MyZmanimRepository
 import com.menachem.camdeck.info.WeatherRepository
 import com.menachem.camdeck.info.ZmanimRepository
 import com.menachem.camdeck.kiosk.KioskHelper
 import com.menachem.camdeck.player.CameraSession
 import com.menachem.camdeck.player.StreamState
 import com.menachem.camdeck.player.StreamStatus
+import com.menachem.camdeck.player.VideoHealth
 import com.menachem.camdeck.update.UpdateManager
 import com.menachem.camdeck.util.NetworkMonitor
 import kotlinx.coroutines.delay
+import java.text.SimpleDateFormat
+import java.time.LocalDate
+import java.util.Date
+import java.util.Locale
 import kotlin.math.ceil
 
 @Composable
@@ -75,7 +89,9 @@ fun Dashboard(activity: MainActivity, settings: AppSettings, onOpenSettings: () 
     var focusedId by remember { mutableStateOf<String?>(null) }
     val online by NetworkMonitor.online.collectAsState()
 
-    // Background refresh loops for the cards.
+    // Background refresh loops for the cards. Each loop is a separate coroutine on the main
+    // dispatcher; the network work inside each repository runs on Dispatchers.IO, so a slow server
+    // never blocks the video, the clock or another card. Each loop restarts only when its own inputs change.
     LaunchedEffect(settings.weatherLat, settings.weatherLon, settings.fahrenheit, online) {
         while (true) {
             WeatherRepository.refresh(settings)   // also gives sunset for the Hebrew date
@@ -92,6 +108,29 @@ fun Dashboard(activity: MainActivity, settings: AppSettings, onOpenSettings: () 
         while (true) {
             if (settings.agendaPlacement != Placement.OFF) CalendarRepository.refresh(context, settings)
             delay(5 * 60_000L)
+        }
+    }
+    // MyZmanim: show the cached day at once, then refresh at start, every 3 hours, right after
+    // midnight, and when the network comes back. A failed refresh keeps the last good day on screen
+    // (marked as not updated) instead of blanking the card.
+    val mzWanted = settings.mzConfigured &&
+        (settings.mzPlacement != Placement.OFF || settings.mzFields.any { it.spot != MzSpot.CARD })
+    LaunchedEffect(settings.mzUser, settings.mzKey, settings.mzLocationId, mzWanted, online) {
+        if (!mzWanted) return@LaunchedEffect
+        MyZmanimRepository.loadCache(context)
+        var lastOk = 0L
+        var lastDate: LocalDate? = null
+        while (true) {
+            val today = LocalDate.now()
+            val due = lastDate != today || System.currentTimeMillis() - lastOk > 3 * 3600_000L
+            if (due && online) {
+                if (MyZmanimRepository.refresh(context, Prefs.current)) {
+                    lastOk = System.currentTimeMillis()
+                    lastDate = today
+                }
+            }
+            // Check every minute so a new day is picked up promptly; retry failures every 5 minutes.
+            delay(if (lastDate == today) 60_000L else 5 * 60_000L)
         }
     }
     // Update check: 2 minutes after start, then every 6 hours.
@@ -115,6 +154,7 @@ fun Dashboard(activity: MainActivity, settings: AppSettings, onOpenSettings: () 
         !(KioskHelper.isDefaultHome(context) || KioskHelper.canDrawOverlays(context)) ||
             !KioskHelper.ignoresBatteryOptimizations(context)
     }
+    val mzCard = settings.mzConfigured && settings.mzPlacement != Placement.OFF
 
     BoxWithConstraints(Modifier.fillMaxSize().background(Palette.Bg)) {
         // Read constraints here; nested Row/Column scopes can't see BoxWithConstraints' receiver.
@@ -123,16 +163,22 @@ fun Dashboard(activity: MainActivity, settings: AppSettings, onOpenSettings: () 
         val panelWidth = boxWidth * (settings.panelWidthPct.coerceIn(20, 50) / 100f)
         val portraitCameraHeight = boxWidth * 0.62f
         val stripHeight = settings.stripHeightDp.coerceIn(100, 420).dp
+        val mzStripWidth = boxWidth * 0.34f
 
         if (settings.layout == LayoutMode.FULLSCREEN) {
             CameraArea(cams, focusedId, { focusedId = it }, settings, landscape, onOpenSettings, Modifier.fillMaxSize())
             if (settings.clockPlacement != ClockPlacement.OFF) {
-                MiniClockOverlay(
-                    settings,
+                Column(
                     Modifier
                         .align(if (settings.clockPlacement == ClockPlacement.TOP) Alignment.TopStart else Alignment.BottomEnd)
                         .padding(16.dp)
-                )
+                ) {
+                    MiniClockOverlay(settings, Modifier)
+                    MyZmanimClockItems(
+                        settings,
+                        Modifier.padding(top = 4.dp).background(Color(0x99000000), RoundedCornerShape(10.dp)).padding(horizontal = 10.dp, vertical = 4.dp)
+                    )
+                }
             }
             GearButton(setupIncomplete, onOpenSettings, Modifier.align(Alignment.TopEnd).padding(8.dp).alpha(0.35f))
         } else {
@@ -141,34 +187,74 @@ fun Dashboard(activity: MainActivity, settings: AppSettings, onOpenSettings: () 
             val bottom = panelItems(settings, Placement.BOTTOM)
             val clockTop = settings.clockPlacement == ClockPlacement.TOP
             val clockBottom = settings.clockPlacement == ClockPlacement.BOTTOM
+            val mzSide = mzCard && settings.mzPlacement == Placement.SIDE
+            val mzTop = mzCard && settings.mzPlacement == Placement.TOP
+            val mzBottom = mzCard && settings.mzPlacement == Placement.BOTTOM
+            val hasSide = side.isNotEmpty() || mzSide
+
+            @Composable
+            fun DashSideColumn(modifier: Modifier) {
+                Column(modifier, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (mzSide) {
+                        MyZmanimCard(
+                            settings,
+                            if (side.isEmpty()) Modifier.fillMaxWidth().weight(1f) else Modifier.fillMaxWidth().heightIn(max = 320.dp)
+                        )
+                    }
+                    if (side.isNotEmpty()) SidePanel(activity, settings, side, Modifier.fillMaxWidth().weight(1f))
+                }
+            }
+
+            @Composable
+            fun DashStripRow(isTop: Boolean) {
+                val items = if (isTop) top else bottom
+                val withMz = if (isTop) mzTop else mzBottom
+                Row(Modifier.fillMaxWidth().height(stripHeight), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (items.isNotEmpty()) Strip(activity, settings, items, Modifier.weight(1f).fillMaxHeight())
+                    if (withMz) {
+                        MyZmanimCard(
+                            settings,
+                            if (items.isEmpty()) Modifier.weight(1f).fillMaxHeight() else Modifier.width(mzStripWidth).fillMaxHeight()
+                        )
+                    }
+                }
+            }
+
+            @Composable
+            fun DashClock() {
+                Column {
+                    ClockBar(settings, updateReady, setupIncomplete, onOpenSettings)
+                    MyZmanimClockItems(settings, Modifier.padding(start = 12.dp, top = 4.dp))
+                }
+            }
 
             if (landscape) {
                 Row(Modifier.fillMaxSize().padding(10.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    if (side.isNotEmpty() && settings.panelSide == PanelSide.LEFT) {
-                        SidePanel(activity, settings, side, Modifier.width(panelWidth).fillMaxHeight())
+                    if (hasSide && settings.panelSide == PanelSide.LEFT) {
+                        DashSideColumn(Modifier.width(panelWidth).fillMaxHeight())
                     }
                     Column(Modifier.weight(1f).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        if (clockTop) ClockBar(settings, updateReady, setupIncomplete, onOpenSettings)
-                        if (top.isNotEmpty()) Strip(activity, settings, top, Modifier.fillMaxWidth().height(stripHeight))
+                        if (clockTop) DashClock()
+                        if (top.isNotEmpty() || mzTop) DashStripRow(true)
                         CameraArea(cams, focusedId, { focusedId = it }, settings, true, onOpenSettings, Modifier.weight(1f).fillMaxWidth())
-                        if (bottom.isNotEmpty()) Strip(activity, settings, bottom, Modifier.fillMaxWidth().height(stripHeight))
-                        if (clockBottom) ClockBar(settings, updateReady, setupIncomplete, onOpenSettings)
+                        if (bottom.isNotEmpty() || mzBottom) DashStripRow(false)
+                        if (clockBottom) DashClock()
                     }
-                    if (side.isNotEmpty() && settings.panelSide == PanelSide.RIGHT) {
-                        SidePanel(activity, settings, side, Modifier.width(panelWidth).fillMaxHeight())
+                    if (hasSide && settings.panelSide == PanelSide.RIGHT) {
+                        DashSideColumn(Modifier.width(panelWidth).fillMaxHeight())
                     }
                 }
             } else {
                 Column(Modifier.fillMaxSize().padding(10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    if (clockTop) ClockBar(settings, updateReady, setupIncomplete, onOpenSettings)
-                    if (top.isNotEmpty()) Strip(activity, settings, top, Modifier.fillMaxWidth().height(stripHeight))
+                    if (clockTop) DashClock()
+                    if (top.isNotEmpty() || mzTop) DashStripRow(true)
                     CameraArea(
                         cams, focusedId, { focusedId = it }, settings, false, onOpenSettings,
-                        if (side.isEmpty()) Modifier.fillMaxWidth().weight(1f) else Modifier.fillMaxWidth().height(portraitCameraHeight)
+                        if (!hasSide) Modifier.fillMaxWidth().weight(1f) else Modifier.fillMaxWidth().height(portraitCameraHeight)
                     )
-                    if (bottom.isNotEmpty()) Strip(activity, settings, bottom, Modifier.fillMaxWidth().height(stripHeight))
-                    if (clockBottom) ClockBar(settings, updateReady, setupIncomplete, onOpenSettings)
-                    if (side.isNotEmpty()) SidePanel(activity, settings, side, Modifier.fillMaxWidth().weight(1f))
+                    if (bottom.isNotEmpty() || mzBottom) DashStripRow(false)
+                    if (clockBottom) DashClock()
+                    if (hasSide) DashSideColumn(Modifier.fillMaxWidth().weight(1f))
                 }
             }
             if (settings.clockPlacement == ClockPlacement.OFF) {
@@ -253,11 +339,12 @@ fun CameraTile(
     modifier: Modifier,
 ) {
     val context = LocalContext.current
-    val session = remember(camera, url, settings.stallTimeoutSec, settings.periodicRestartHours) {
+    val session = remember(camera, url, settings.stallTimeoutSec, settings.periodicRestartHours, settings.freezeWarnSec) {
         CameraSession(
             context, camera, url,
             stallTimeoutMs = settings.stallTimeoutSec.coerceIn(5, 300) * 1000L,
             periodicRestartMs = settings.periodicRestartHours.coerceIn(0, 48) * 3600_000L,
+            freezeWarnMs = settings.freezeWarnSec.coerceIn(2, 30) * 1000L,
         )
     }
     DisposableEffect(session) {
@@ -268,6 +355,9 @@ fun CameraTile(
         if (started) session.start() else session.stop()
     }
     val status by session.status.collectAsState()
+    val health by session.health.collectAsState()
+    val playing = status.state == StreamState.PLAYING
+    val live = playing && health.live
     val fullBleed = settings.layout == LayoutMode.FULLSCREEN
     val shape = RoundedCornerShape(if (fullBleed) 0.dp else 18.dp)
 
@@ -280,11 +370,13 @@ fun CameraTile(
             },
             modifier = Modifier.fillMaxSize()
         )
-        if (status.state != StreamState.PLAYING) {
-            StatusOverlay(camera.name, status, Modifier.fillMaxSize())
+        when {
+            !playing -> StatusOverlay(camera.name, status, health, settings.use24h, Modifier.fillMaxSize())
+            !health.hadFrame -> StartingOverlay(camera.name, Modifier.fillMaxSize())
+            !live -> FrozenOverlay(health, settings.use24h, shape, Modifier.fillMaxSize())
         }
         if (settings.showCameraLabels) {
-            CameraLabel(camera.name, status, Modifier.align(Alignment.TopStart).padding(12.dp))
+            CameraLabel(camera.name, status, health, live, Modifier.align(Alignment.TopStart).padding(12.dp))
         }
         // Transparent touch layer above the video surface.
         Box(
@@ -297,36 +389,101 @@ fun CameraTile(
     }
 }
 
+private fun clockText(ms: Long, use24h: Boolean): String =
+    if (ms <= 0) "" else SimpleDateFormat(if (use24h) "HH:mm:ss" else "h:mm:ss a", Locale.US).format(Date(ms))
+
 @Composable
-private fun CameraLabel(name: String, status: StreamStatus, modifier: Modifier) {
-    val (dot, text) = when (status.state) {
-        StreamState.PLAYING -> Palette.Good to "LIVE"
-        StreamState.CONNECTING -> Palette.Warn to "CONNECTING"
-        StreamState.RECONNECTING -> Palette.Warn to "RECONNECTING"
-        StreamState.OFFLINE -> Palette.Bad to "OFFLINE"
-        StreamState.IDLE -> Palette.TextDim to "PAUSED"
+private fun CameraLabel(name: String, status: StreamStatus, health: VideoHealth, live: Boolean, modifier: Modifier) {
+    // LIVE is only ever shown while new pictures are actually reaching the screen.
+    val (dot, text) = when {
+        live -> Palette.Good to "LIVE"
+        status.state == StreamState.PLAYING && !health.hadFrame -> Palette.Warn to "STARTING"
+        status.state == StreamState.PLAYING -> Palette.Bad to "NOT LIVE"
+        status.state == StreamState.CONNECTING -> Palette.Warn to "CONNECTING"
+        status.state == StreamState.RECONNECTING -> Palette.Bad to "NOT LIVE \u00B7 RECONNECTING"
+        status.state == StreamState.OFFLINE -> Palette.Bad to "OFFLINE"
+        else -> Palette.TextDim to "PAUSED"
     }
+    val pulse = rememberInfiniteTransition()
+    val dotAlpha by pulse.animateFloat(
+        initialValue = 1f, targetValue = if (live) 0.35f else 1f,
+        animationSpec = infiniteRepeatable(tween(900, easing = LinearEasing), RepeatMode.Reverse)
+    )
     Row(
         modifier
-            .background(Color(0x99000000), RoundedCornerShape(50))
+            .background(if (live) Color(0x99000000) else Color(0xCC000000), RoundedCornerShape(50))
             .padding(horizontal = 12.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        Box(Modifier.size(8.dp).background(dot, CircleShape))
+        Box(Modifier.size(9.dp).alpha(dotAlpha).background(dot, CircleShape))
         Text(name, color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-        Text(text, color = Color(0xCCFFFFFF), fontSize = 11.sp, fontWeight = FontWeight.Bold)
+        Text(text, color = if (live) Color(0xCCFFFFFF) else Color(0xFFFF8A80), fontSize = 11.sp, fontWeight = FontWeight.Bold)
+    }
+}
+
+/** Connected, waiting for the first picture. Covers the surface so no old picture shows through. */
+@Composable
+private fun StartingOverlay(name: String, modifier: Modifier) {
+    Box(modifier.background(Color(0xE60A0E13)), contentAlignment = Alignment.Center) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            CircularProgressIndicator(color = Palette.Accent, strokeWidth = 3.dp, modifier = Modifier.size(42.dp))
+            Text("Starting video from $name\u2026", color = Palette.Text, fontSize = 18.sp)
+        }
+    }
+}
+
+/**
+ * The picture stopped updating. Made impossible to miss: a pulsing red frame, a red tint over the
+ * old picture and a banner with how long it has been frozen and when the last real picture arrived.
+ */
+@Composable
+private fun FrozenOverlay(health: VideoHealth, use24h: Boolean, shape: RoundedCornerShape, modifier: Modifier) {
+    val pulse = rememberInfiniteTransition()
+    val a by pulse.animateFloat(
+        initialValue = 0.45f, targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(700, easing = LinearEasing), RepeatMode.Reverse)
+    )
+    Box(
+        modifier
+            .background(Color(0x66B00020))
+            .border(8.dp, Color(0xFFFF1744).copy(alpha = a), shape),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            Modifier
+                .background(Color(0xE6B00020), RoundedCornerShape(16.dp))
+                .padding(horizontal = 28.dp, vertical = 18.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Text("\u26A0 NOT LIVE", color = Color.White, fontSize = 34.sp, fontWeight = FontWeight.Black)
+            Text(
+                "Picture frozen for ${health.frozenSec}s",
+                color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.SemiBold
+            )
+            val last = clockText(health.lastFrameWallMs, use24h)
+            if (last.isNotBlank()) Text("Last real picture at $last", color = Color(0xFFFFE0E0), fontSize = 15.sp)
+            Text(
+                if (health.dataStillFlowing) "Data is still arriving but the picture isn't updating."
+                else "No data from the camera.",
+                color = Color(0xFFFFE0E0), fontSize = 13.sp, textAlign = TextAlign.Center
+            )
+        }
     }
 }
 
 @Composable
-private fun StatusOverlay(name: String, status: StreamStatus, modifier: Modifier) {
-    Box(modifier.background(Color(0xCC0A0E13)), contentAlignment = Alignment.Center) {
+private fun StatusOverlay(name: String, status: StreamStatus, health: VideoHealth, use24h: Boolean, modifier: Modifier) {
+    Box(modifier.background(Color(0xE60A0E13)), contentAlignment = Alignment.Center) {
         Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
             if (status.state == StreamState.CONNECTING || status.state == StreamState.RECONNECTING) {
                 CircularProgressIndicator(color = Palette.Accent, strokeWidth = 3.dp, modifier = Modifier.size(42.dp))
             } else {
                 Text("\uD83D\uDCF7", fontSize = 40.sp)
+            }
+            if (status.state != StreamState.IDLE) {
+                Text("NOT LIVE", color = Color(0xFFFF8A80), fontSize = 22.sp, fontWeight = FontWeight.Black)
             }
             Text(
                 when (status.state) {
@@ -343,6 +500,9 @@ private fun StatusOverlay(name: String, status: StreamStatus, modifier: Modifier
                     modifier = Modifier.padding(horizontal = 32.dp)
                 )
             }
+            val last = clockText(health.lastFrameWallMs, use24h)
+            if (last.isNotBlank()) Text("Last real picture at $last", color = Palette.TextDim, fontSize = 13.sp)
+            if (health.softwareFallback) Text("Using software decoding after repeated freezes", color = Palette.TextDim, fontSize = 12.sp)
             if (status.reconnects > 0) {
                 Text("Reconnects this session: ${status.reconnects}", color = Palette.TextDim, fontSize = 12.sp)
             }
