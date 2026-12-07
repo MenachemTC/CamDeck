@@ -119,4 +119,55 @@ object CalendarRepository {
         }
         out
     }
+
+    /**
+     * Every event in a month, grouped by day, for the big calendar view. Multi-day events are
+     * listed on each day they cover. All-day events are stored in UTC by Android, so their dates
+     * are read in UTC (otherwise they can land on the previous day in New York).
+     */
+    suspend fun monthEvents(context: Context, ym: YearMonth, ids: Set<Long>): Map<LocalDate, List<CalEvent>> = withContext(Dispatchers.IO) {
+        val out = mutableMapOf<LocalDate, MutableList<CalEvent>>()
+        if (!hasPermission(context)) return@withContext emptyMap<LocalDate, List<CalEvent>>()
+        val zone = ZoneId.systemDefault()
+        val first = ym.atDay(1)
+        val last = ym.atEndOfMonth()
+        val start = first.minusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
+        val end = last.plusDays(2).atStartOfDay(zone).toInstant().toEpochMilli()
+        val builder = CalendarContract.Instances.CONTENT_URI.buildUpon()
+        ContentUris.appendId(builder, start)
+        ContentUris.appendId(builder, end)
+        try {
+            context.contentResolver.query(
+                builder.build(),
+                arrayOf("title", "begin", "end", "allDay", "displayColor", "calendar_id", "calendar_displayName"),
+                null, null, "begin ASC"
+            )?.use { c ->
+                while (c.moveToNext()) {
+                    if (ids.isNotEmpty() && c.getLong(5) !in ids) continue
+                    val ev = CalEvent(
+                        title = c.getString(0)?.takeIf { it.isNotBlank() } ?: "(No title)",
+                        begin = c.getLong(1),
+                        end = c.getLong(2),
+                        allDay = c.getInt(3) == 1,
+                        color = c.getInt(4),
+                        calendarName = c.getString(6) ?: "",
+                    )
+                    val z = if (ev.allDay) ZoneOffset.UTC else zone
+                    val d0 = Instant.ofEpochMilli(ev.begin).atZone(z).toLocalDate()
+                    var d1 = Instant.ofEpochMilli((ev.end - 1).coerceAtLeast(ev.begin)).atZone(z).toLocalDate()
+                    if (d1.isBefore(d0)) d1 = d0
+                    var d = d0
+                    var guard = 0
+                    while (!d.isAfter(d1) && guard < 40) {
+                        if (!d.isBefore(first) && !d.isAfter(last)) out.getOrPut(d) { mutableListOf() }.add(ev)
+                        d = d.plusDays(1)
+                        guard++
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            EventLog.log("Calendar", "Month events query failed: ${e.message}")
+        }
+        out.mapValues { it.value.toList() }
+    }
 }

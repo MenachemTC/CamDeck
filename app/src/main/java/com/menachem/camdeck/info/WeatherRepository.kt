@@ -6,15 +6,34 @@ import com.menachem.camdeck.util.EventLog
 import com.menachem.camdeck.util.NetUtil
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.util.Locale
 
-data class DayForecast(val date: LocalDate, val code: Int, val max: Double, val min: Double, val precipPct: Int)
+data class DayForecast(
+    val date: LocalDate,
+    val code: Int,
+    val max: Double,
+    val min: Double,
+    val precipPct: Int,
+    val precipAmount: Double = 0.0,     // mm, or inches when fahrenheit
+    val uvMax: Double = 0.0,
+    val windMax: Double = 0.0,
+    val sunrise: LocalDateTime? = null,
+    val sunset: LocalDateTime? = null,
+)
 
-data class HourForecast(val time: LocalDateTime, val code: Int, val temp: Double, val precipPct: Int, val isDay: Boolean)
+data class HourForecast(
+    val time: LocalDateTime,
+    val code: Int,
+    val temp: Double,
+    val precipPct: Int,
+    val isDay: Boolean,
+    val precipAmount: Double = 0.0,
+)
 
 data class Weather(
     val temp: Double,
@@ -63,13 +82,14 @@ object WeatherRepository {
         loadCache()
         val lat = s.weatherLat ?: return
         val lon = s.weatherLon ?: return
-        val unit = if (s.fahrenheit) "&temperature_unit=fahrenheit&wind_speed_unit=mph" else "&wind_speed_unit=kmh"
+        val unit = if (s.fahrenheit) "&temperature_unit=fahrenheit&wind_speed_unit=mph&precipitation_unit=inch" else "&wind_speed_unit=kmh"
         val url = "https://" + FORECAST_HOST + "/v1/forecast" +
             "?latitude=${fmt(lat)}&longitude=${fmt(lon)}" +
             "&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m,is_day" +
-            "&hourly=temperature_2m,weather_code,precipitation_probability,is_day" +
-            "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,sunrise,sunset" +
-            "&timezone=auto&forecast_days=7$unit"
+            "&hourly=temperature_2m,weather_code,precipitation_probability,precipitation,is_day" +
+            "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,precipitation_sum," +
+            "uv_index_max,wind_speed_10m_max,sunrise,sunset" +
+            "&timezone=auto&forecast_days=10$unit"
         try {
             val body = NetUtil.httpGet(url)
             val now = System.currentTimeMillis()
@@ -96,10 +116,41 @@ object WeatherRepository {
         return out
     }
 
+    /**
+     * Chance of rain from now through the next [hours] hours. The daily "max probability" counts
+     * hours that already passed (and is often high for a trace that never reaches the ground),
+     * which is why the card used to show 100% on a dry day.
+     */
+    fun rainChanceAhead(w: Weather, hours: Int = 12): Int {
+        val from = LocalDateTime.now().withMinute(0).withSecond(0).withNano(0)
+        return w.hours.filter { !it.time.isBefore(from) }.take(hours).maxOfOrNull { it.precipPct } ?: 0
+    }
+
+    /** Expected rain or snow amount over the next [hours] hours. */
+    fun rainAmountAhead(w: Weather, hours: Int = 12): Double {
+        val from = LocalDateTime.now().withMinute(0).withSecond(0).withNano(0)
+        return w.hours.filter { !it.time.isBefore(from) }.take(hours).sumOf { it.precipAmount }
+    }
+
+    /** True when rain is worth mentioning: a real chance and a measurable amount. */
+    fun rainWorthShowing(pct: Int, amount: Double, fahrenheit: Boolean): Boolean =
+        pct >= 30 && amount >= (if (fahrenheit) 0.01 else 0.2)
+
+    fun amountText(v: Double, fahrenheit: Boolean): String =
+        if (fahrenheit) String.format(Locale.US, "%.2f in", v) else String.format(Locale.US, "%.1f mm", v)
+
     private fun fmt(v: Double) = String.format(Locale.US, "%.4f", v)
 
     private fun parseTime(s: String?): LocalDateTime? =
-        try { if (s.isNullOrBlank()) null else LocalDateTime.parse(s) } catch (_: Exception) { null }
+        try { if (s.isNullOrBlank() || s == "null") null else LocalDateTime.parse(s) } catch (_: Exception) { null }
+
+    private fun dbl(a: JSONArray?, i: Int): Double {
+        if (a == null || a.isNull(i)) return 0.0
+        val v = a.optDouble(i, 0.0)
+        return if (v.isNaN()) 0.0 else v
+    }
+
+    private fun int(a: JSONArray?, i: Int): Int = if (a == null || a.isNull(i)) 0 else a.optInt(i, 0)
 
     private fun parse(o: JSONObject, fahrenheit: Boolean, fetchedAt: Long): Weather {
         val c = o.getJSONObject("current")
@@ -109,6 +160,9 @@ object WeatherRepository {
         val maxes = d.getJSONArray("temperature_2m_max")
         val mins = d.getJSONArray("temperature_2m_min")
         val precip = d.optJSONArray("precipitation_probability_max")
+        val precipSum = d.optJSONArray("precipitation_sum")
+        val uv = d.optJSONArray("uv_index_max")
+        val windMax = d.optJSONArray("wind_speed_10m_max")
         val sunrises = d.optJSONArray("sunrise")
         val sunsets = d.optJSONArray("sunset")
         val days = mutableListOf<DayForecast>()
@@ -118,7 +172,12 @@ object WeatherRepository {
                 code = codes.optInt(i),
                 max = maxes.optDouble(i),
                 min = mins.optDouble(i),
-                precipPct = precip?.optInt(i, 0) ?: 0,
+                precipPct = int(precip, i),
+                precipAmount = dbl(precipSum, i),
+                uvMax = dbl(uv, i),
+                windMax = dbl(windMax, i),
+                sunrise = parseTime(sunrises?.optString(i)),
+                sunset = parseTime(sunsets?.optString(i)),
             )
         }
 
@@ -129,6 +188,7 @@ object WeatherRepository {
             val hTemps = h.optJSONArray("temperature_2m")
             val hCodes = h.optJSONArray("weather_code")
             val hPrecip = h.optJSONArray("precipitation_probability")
+            val hAmount = h.optJSONArray("precipitation")
             val hDay = h.optJSONArray("is_day")
             val nowHour = parseTime(c.optString("time"))?.withMinute(0)?.withSecond(0)
             if (hTimes != null && hTemps != null && hCodes != null) {
@@ -139,10 +199,11 @@ object WeatherRepository {
                         time = t,
                         code = hCodes.optInt(i),
                         temp = hTemps.optDouble(i),
-                        precipPct = hPrecip?.optInt(i, 0) ?: 0,
+                        precipPct = int(hPrecip, i),
                         isDay = (hDay?.optInt(i, 1) ?: 1) == 1,
+                        precipAmount = dbl(hAmount, i),
                     )
-                    if (hours.size >= 48) break
+                    if (hours.size >= 72) break
                 }
             }
         }
