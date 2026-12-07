@@ -12,7 +12,6 @@ import java.time.LocalDate
 import java.time.OffsetDateTime
 import java.time.YearMonth
 import java.time.ZoneId
-import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.TimeZone
 import android.icu.util.Calendar as IcuCalendar
@@ -48,6 +47,16 @@ object HebrewDate {
     /** Hebrew date for the daytime of a civil date. */
     fun partsOf(date: LocalDate): Parts =
         parts(date.atTime(12, 0).atZone(ZoneId.systemDefault()).toInstant().toEpochMilli())
+
+    /**
+     * Today's Hebrew date for the clock. [rolled] = the evening part: after shkiah (or tzeis)
+     * the Hebrew date is already the next day; [nightLabel] then says so ("ליל" / "Night of").
+     */
+    fun clockText(millis: Long, rolled: Boolean, hebrew: Boolean, nightLabel: Boolean): String {
+        val base = if (hebrew) formatHebrew(millis, rolled) else format(millis, rolled)
+        if (!rolled || !nightLabel) return base
+        return if (hebrew) "\u05DC\u05D9\u05DC $base" else "Night of $base"
+    }
 
     /** "16 Kislev 5787" */
     fun format(millis: Long, afterSunset: Boolean): String {
@@ -115,11 +124,19 @@ private val HEBCAL_HOST = listOf("www", "hebcal", "com").joinToString(".")
 fun inIsrael(lat: Double, lon: Double) = lat in 29.4..33.4 && lon in 34.2..35.95
 
 /** One Hebcal calendar entry. [hebrew] is Hebcal's Hebrew title (blank if none). */
-data class HolidayItem(val date: LocalDate, val title: String, val category: String, val major: Boolean, val hebrew: String = "")
+data class HolidayItem(
+    val date: LocalDate,
+    val title: String,
+    val category: String,
+    val major: Boolean,
+    val hebrew: String = "",
+    val time: java.time.LocalDateTime? = null,   // candle lighting / havdalah time
+)
 
 /**
- * Holidays, Rosh Chodesh, candle lighting and parsha for a whole month, from Hebcal
+ * Holidays, Rosh Chodesh, candle lighting, havdalah and parsha for a whole month, from Hebcal
  * (free, nonprofit, no ads, CC BY 4.0). Location-based: candle times use the weather location.
+ * This is also where the weekly "Candle lighting" and "Shabbos/Yom Tov ends" zmanim come from.
  */
 object HebcalMonth {
     private val _data = MutableStateFlow<Map<String, List<HolidayItem>>>(emptyMap())
@@ -164,52 +181,11 @@ object HebcalMonth {
             val subcat = it.optString("subcat")
             val major = category == "holiday" && (subcat == "major" || it.optBoolean("yomtov", false))
             val he = it.optString("hebrew").let { h -> if (h == "null") "" else h }
-            out += HolidayItem(date, it.optString("title"), category, major, he)
+            val time = if (dateStr.contains("T")) {
+                try { OffsetDateTime.parse(dateStr).atZoneSameInstant(ZoneId.systemDefault()).toLocalDateTime() } catch (_: Exception) { null }
+            } else null
+            out += HolidayItem(date, it.optString("title"), category, major, he, time)
         }
         return out.sortedBy { it.date }
-    }
-}
-
-data class ZmanItem(val label: String, val value: String, val highlight: Boolean = false)
-
-/** This week's Shabbos/Yom Tov times from Hebcal, for the weather location. */
-object ZmanimRepository {
-    private val _items = MutableStateFlow<List<ZmanItem>>(emptyList())
-    val items: StateFlow<List<ZmanItem>> = _items
-
-    suspend fun refresh(s: AppSettings) {
-        val lat = s.weatherLat ?: return
-        val lon = s.weatherLon ?: return
-        val tz = TimeZone.getDefault().id
-        val url = "https://" + HEBCAL_HOST + "/shabbat?cfg=json" +
-            "&latitude=${String.format(Locale.US, "%.4f", lat)}" +
-            "&longitude=${String.format(Locale.US, "%.4f", lon)}" +
-            "&tzid=$tz&b=${s.candleMinutes}&M=on&i=${if (inIsrael(lat, lon)) "on" else "off"}"
-        try {
-            val body = NetUtil.httpGet(url)
-            val arr = JSONObject(body).optJSONArray("items") ?: return
-            val timeFmt = DateTimeFormatter.ofPattern("EEE h:mm a", Locale.US)
-            val dayFmt = DateTimeFormatter.ofPattern("EEE, MMM d", Locale.US)
-            val out = mutableListOf<ZmanItem>()
-            for (i in 0 until arr.length()) {
-                val it = arr.optJSONObject(i) ?: continue
-                val category = it.optString("category")
-                val date = it.optString("date")
-                val title = it.optString("title")
-                val pretty = try {
-                    if (date.contains("T")) OffsetDateTime.parse(date).format(timeFmt)
-                    else LocalDate.parse(date).format(dayFmt)
-                } catch (_: Exception) { date }
-                when (category) {
-                    "candles" -> out += ZmanItem("Candle lighting", pretty, highlight = true)
-                    "havdalah" -> out += ZmanItem("Havdalah", pretty, highlight = true)
-                    "parashat" -> out += ZmanItem(title, "")
-                    "holiday" -> out += ZmanItem(title, pretty)
-                }
-            }
-            _items.value = out
-        } catch (e: Exception) {
-            EventLog.log("Zmanim", "Refresh failed: ${e.message}")
-        }
     }
 }

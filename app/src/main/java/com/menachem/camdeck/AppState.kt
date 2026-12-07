@@ -15,6 +15,15 @@ object AppState {
     @Volatile var lastLeftAt = 0L          // elapsedRealtime when the activity last paused
     @Volatile var suppressUntil = 0L       // auto-return and auto-pin are paused until this time
 
+    /** elapsedRealtime of the last touch or setting change anywhere in the app (main window and pop-ups). */
+    @Volatile var lastTouch = SystemClock.elapsedRealtime()
+
+    fun touch() {
+        lastTouch = SystemClock.elapsedRealtime()
+    }
+
+    fun idleMs(): Long = SystemClock.elapsedRealtime() - lastTouch
+
     fun suppressAutoReturn(ms: Long) {
         suppressUntil = SystemClock.elapsedRealtime() + ms
     }

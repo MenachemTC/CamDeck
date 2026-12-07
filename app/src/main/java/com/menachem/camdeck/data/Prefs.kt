@@ -2,6 +2,7 @@ package com.menachem.camdeck.data
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.menachem.camdeck.AppState
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import org.json.JSONObject
@@ -23,10 +24,12 @@ object Prefs {
         return try { AppSettings.fromJson(JSONObject(raw)) } catch (_: Exception) { AppSettings() }
     }
 
+    /** Changes settings. Also counts as activity, so an idle timer doesn't close a screen mid-edit. */
     @Synchronized
     fun update(transform: (AppSettings) -> AppSettings) {
         val next = transform(_settings.value)
         _settings.value = next
+        AppState.touch()
         sp.edit().putString("settings", next.toJson().toString()).apply()
     }
 

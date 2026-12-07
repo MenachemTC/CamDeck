@@ -7,6 +7,7 @@ import android.content.pm.PackageManager
 import android.provider.CalendarContract
 import androidx.core.content.ContextCompat
 import com.menachem.camdeck.data.AppSettings
+import com.menachem.camdeck.data.Prefs
 import com.menachem.camdeck.util.EventLog
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -25,11 +26,15 @@ data class CalEvent(
     val allDay: Boolean,
     val color: Int,
     val calendarName: String,
+    val customId: String = "",   // set for events added in CamDeck
 )
 
 data class CalInfo(val id: Long, val name: String, val account: String, val color: Int)
 
-/** Reads events from the tablet's calendar provider (Samsung Calendar, Google, etc.). Read-only. */
+/**
+ * Reads the tablet's calendars (Samsung Calendar, Google, etc.) and merges in the events added in
+ * CamDeck. The tablet copies of CamDeck events are skipped so nothing shows twice.
+ */
 object CalendarRepository {
     private val _events = MutableStateFlow<List<CalEvent>>(emptyList())
     val events: StateFlow<List<CalEvent>> = _events
@@ -57,11 +62,16 @@ object CalendarRepository {
     }
 
     suspend fun refresh(context: Context, s: AppSettings) = withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
+        val today = LocalDate.now()
+        val custom = EventStore.occurrences(s, today, today.plusDays(s.calendarDays.coerceIn(1, 31).toLong()))
+            .map { (d, ev) -> EventStore.toCalEvent(ev, d) }
+            .filter { it.allDay || it.end > now }
         if (!hasPermission(context)) {
-            _events.value = emptyList()
+            _events.value = custom.sortedBy { it.begin }
             return@withContext
         }
-        val now = System.currentTimeMillis()
+        val mirrored = EventStore.mirroredIds(s)
         val start = now - 12L * 3600_000L
         val end = now + s.calendarDays.coerceIn(1, 31) * 86_400_000L
         val builder = CalendarContract.Instances.CONTENT_URI.buildUpon()
@@ -71,12 +81,13 @@ object CalendarRepository {
         try {
             context.contentResolver.query(
                 builder.build(),
-                arrayOf("title", "begin", "end", "allDay", "displayColor", "calendar_id", "calendar_displayName"),
+                arrayOf("title", "begin", "end", "allDay", "displayColor", "calendar_id", "calendar_displayName", "event_id"),
                 null, null, "begin ASC"
             )?.use { c ->
                 while (c.moveToNext()) {
                     val calId = c.getLong(5)
                     if (s.calendarIds.isNotEmpty() && calId !in s.calendarIds) continue
+                    if (c.getLong(7) in mirrored) continue
                     val ev = CalEvent(
                         title = c.getString(0)?.takeIf { it.isNotBlank() } ?: "(No title)",
                         begin = c.getLong(1),
@@ -91,10 +102,10 @@ object CalendarRepository {
         } catch (e: Exception) {
             EventLog.log("Calendar", "Query failed: ${e.message}")
         }
-        _events.value = out.take(40)
+        _events.value = (out + custom).sortedBy { it.begin }.take(40)
     }
 
-    /** Days in a month that have at least one event (for dots on the month grid). */
+    /** Days in a month that have at least one tablet-calendar event (green dots on the month grid). */
     suspend fun eventDays(context: Context, ym: YearMonth, ids: Set<Long>): Set<LocalDate> = withContext(Dispatchers.IO) {
         if (!hasPermission(context)) return@withContext emptySet<LocalDate>()
         val zone = ZoneId.systemDefault()
@@ -106,10 +117,12 @@ object CalendarRepository {
         val out = mutableSetOf<LocalDate>()
         try {
             context.contentResolver.query(
-                builder.build(), arrayOf("begin", "allDay", "calendar_id"), null, null, null
+                builder.build(), arrayOf("begin", "allDay", "calendar_id", "event_id"), null, null, null
             )?.use { c ->
+                val mirrored = EventStore.mirroredIds()
                 while (c.moveToNext()) {
                     if (ids.isNotEmpty() && c.getLong(2) !in ids) continue
+                    if (c.getLong(3) in mirrored) continue
                     val instant = Instant.ofEpochMilli(c.getLong(0))
                     out += if (c.getInt(1) == 1) instant.atZone(ZoneOffset.UTC).toLocalDate() else instant.atZone(zone).toLocalDate()
                 }
@@ -120,6 +133,10 @@ object CalendarRepository {
         out
     }
 
+    /** Days in a month with an event added in CamDeck (red dot on the month grid). */
+    fun customDays(ym: YearMonth, s: AppSettings = Prefs.current): Set<LocalDate> =
+        EventStore.occurrences(s, ym.atDay(1), ym.atEndOfMonth()).map { it.first }.toSet()
+
     /**
      * Every event in a month, grouped by day, for the big calendar view. Multi-day events are
      * listed on each day they cover. All-day events are stored in UTC by Android, so their dates
@@ -127,10 +144,13 @@ object CalendarRepository {
      */
     suspend fun monthEvents(context: Context, ym: YearMonth, ids: Set<Long>): Map<LocalDate, List<CalEvent>> = withContext(Dispatchers.IO) {
         val out = mutableMapOf<LocalDate, MutableList<CalEvent>>()
-        if (!hasPermission(context)) return@withContext emptyMap<LocalDate, List<CalEvent>>()
         val zone = ZoneId.systemDefault()
         val first = ym.atDay(1)
         val last = ym.atEndOfMonth()
+        val s = Prefs.current
+        EventStore.occurrences(s, first, last).forEach { (d, ev) -> out.getOrPut(d) { mutableListOf() }.add(EventStore.toCalEvent(ev, d)) }
+        if (!hasPermission(context)) return@withContext out.mapValues { it.value.sortedBy { e -> e.begin } }
+        val mirrored = EventStore.mirroredIds(s)
         val start = first.minusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
         val end = last.plusDays(2).atStartOfDay(zone).toInstant().toEpochMilli()
         val builder = CalendarContract.Instances.CONTENT_URI.buildUpon()
@@ -139,11 +159,12 @@ object CalendarRepository {
         try {
             context.contentResolver.query(
                 builder.build(),
-                arrayOf("title", "begin", "end", "allDay", "displayColor", "calendar_id", "calendar_displayName"),
+                arrayOf("title", "begin", "end", "allDay", "displayColor", "calendar_id", "calendar_displayName", "event_id"),
                 null, null, "begin ASC"
             )?.use { c ->
                 while (c.moveToNext()) {
                     if (ids.isNotEmpty() && c.getLong(5) !in ids) continue
+                    if (c.getLong(7) in mirrored) continue
                     val ev = CalEvent(
                         title = c.getString(0)?.takeIf { it.isNotBlank() } ?: "(No title)",
                         begin = c.getLong(1),
@@ -168,6 +189,6 @@ object CalendarRepository {
         } catch (e: Exception) {
             EventLog.log("Calendar", "Month events query failed: ${e.message}")
         }
-        out.mapValues { it.value.toList() }
+        out.mapValues { it.value.sortedBy { e -> e.begin } }
     }
 }

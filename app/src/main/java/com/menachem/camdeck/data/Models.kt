@@ -2,6 +2,8 @@ package com.menachem.camdeck.data
 
 import org.json.JSONArray
 import org.json.JSONObject
+import java.time.LocalDate
+import java.time.LocalTime
 import java.util.UUID
 
 enum class PlayerEngine(val label: String) {
@@ -54,6 +56,63 @@ enum class ZSpot(val label: String) {
 enum class ZSource(val label: String) { CHABAD("Chabad.org"), HEBCAL("Hebcal") }
 
 enum class ZNames(val label: String) { ENGLISH("English names"), HEBREW("\u05E9\u05DE\u05D5\u05EA \u05D1\u05E2\u05D1\u05E8\u05D9\u05EA (Hebrew)") }
+
+/** When the Hebrew date next to the clock moves to the next day. */
+enum class HebChange(val label: String) {
+    SHKIAH("At shkiah"),
+    TZEIS("At tzeis hakochavim"),
+    MIDNIGHT("At midnight")
+}
+
+enum class Repeat(val label: String) { NONE("Once"), WEEKLY("Every week"), YEARLY("Every year") }
+
+/**
+ * An event added in CamDeck. CamDeck keeps its own copy (so it survives even without calendar
+ * access) and mirrors it into the tablet's calendar as a backup ([phoneEventId], -1 = not yet).
+ */
+data class CustomEvent(
+    val id: String = UUID.randomUUID().toString(),
+    val title: String = "",
+    val date: LocalDate = LocalDate.now(),
+    val start: LocalTime? = null,      // null = all day
+    val end: LocalTime? = null,
+    val notes: String = "",
+    val repeat: Repeat = Repeat.NONE,
+    val showInClock: Boolean = true,   // red, next to the time and date
+    val daysBefore: Int = 0,           // start showing next to the time this many days early
+    val phoneEventId: Long = -1L,
+) {
+    /** True when this event happens on [d] (repeats included). */
+    fun occursOn(d: LocalDate): Boolean = when (repeat) {
+        Repeat.NONE -> d == date
+        Repeat.WEEKLY -> !d.isBefore(date) && d.dayOfWeek == date.dayOfWeek
+        Repeat.YEARLY -> !d.isBefore(date) && d.monthValue == date.monthValue && d.dayOfMonth == date.dayOfMonth
+    }
+
+    fun toJson(): JSONObject = JSONObject()
+        .put("id", id).put("title", title).put("date", date.toString())
+        .put("start", start?.toString() ?: "").put("end", end?.toString() ?: "")
+        .put("notes", notes).put("repeat", repeat.name).put("showInClock", showInClock)
+        .put("daysBefore", daysBefore).put("phoneEventId", phoneEventId)
+
+    companion object {
+        fun fromJson(o: JSONObject): CustomEvent? = try {
+            fun t(k: String): LocalTime? = o.optString(k, "").let { if (it.isBlank()) null else LocalTime.parse(it) }
+            CustomEvent(
+                id = o.optString("id").ifBlank { UUID.randomUUID().toString() },
+                title = o.optString("title"),
+                date = LocalDate.parse(o.getString("date")),
+                start = t("start"),
+                end = t("end"),
+                notes = o.optString("notes"),
+                repeat = enumOr(o.optString("repeat"), Repeat.NONE),
+                showInClock = o.optBoolean("showInClock", true),
+                daysBefore = o.optInt("daysBefore", 0),
+                phoneEventId = o.optLong("phoneEventId", -1L),
+            )
+        } catch (_: Exception) { null }
+    }
+}
 
 internal inline fun <reified T : Enum<T>> enumOr(name: String?, default: T): T =
     try { if (name.isNullOrBlank()) default else enumValueOf<T>(name) } catch (_: Exception) { default }
@@ -114,8 +173,9 @@ data class ZField(val key: String, val spot: ZSpot = ZSpot.UNDER_FEED, val label
     }
 }
 
-val DEFAULT_ZFIELDS: List<ZField> = listOf("alos", "netz", "shma", "tefila", "chatzos", "minchaGedola", "plag", "shkiah", "tzeis")
-    .map { ZField(it, ZSpot.UNDER_FEED) }
+val DEFAULT_ZFIELDS: List<ZField> =
+    listOf("alos", "netz", "shma", "tefila", "chatzos", "minchaGedola", "plag", "shkiah", "tzeis", "nextCandles", "nextHavdalah")
+        .map { ZField(it, ZSpot.CLOCK) }
 
 private fun intMapToJson(m: Map<String, Int>): JSONObject = JSONObject().also { o -> m.forEach { (k, v) -> o.put(k, v) } }
 
@@ -164,7 +224,7 @@ data class AppSettings(
     val calendarIds: Set<Long> = emptySet(),   // empty = all visible calendars
     val calendarDays: Int = 7,
 
-    val zmanimPlacement: Placement = Placement.OFF,
+    val zmanimPlacement: Placement = Placement.OFF,   // old Shabbos card, no longer shown (kept for old backups)
     val candleMinutes: Int = 18,
 
     // Daily zmanim (Chabad.org or Hebcal, free, no key)
@@ -177,7 +237,7 @@ data class AppSettings(
     val zDimPast: Boolean = true,
     val zFeedTextSp: Int = 15,
 
-    // Card sizes. Keys: weather, month, agenda, shabbos, zmanim. Height 0 = automatic.
+    // Card sizes. Keys: weather, month, agenda, zmanim. Height 0 = automatic.
     val cardHeights: Map<String, Int> = emptyMap(),   // dp, side panel
     val cardWidths: Map<String, Int> = emptyMap(),    // relative width x10, above/below the camera
     val monthShowList: Boolean = true,                // holiday list under the month grid
@@ -186,6 +246,12 @@ data class AppSettings(
     val hebrewDateHebrew: Boolean = false,            // Hebrew date in Hebrew letters
     val clockShowParsha: Boolean = true,              // parsha + today's holiday next to the date
     val zFeedOverlay: Boolean = true,                 // zmanim drawn over the bottom of the video
+    val hebChange: HebChange = HebChange.SHKIAH,
+    val hebNightLabel: Boolean = true,                // "Night of" once the date has moved
+    val homeReturnSec: Int = 90,                      // back to the main screen after this long untouched (0 = never)
+    val customEvents: List<CustomEvent> = emptyList(),
+    val eventsCalendarId: Long = -1L,                 // tablet calendar used as backup (-1 = CamDeck's own)
+    val eventsInClock: Boolean = true,
 
     val widgets: List<WidgetSlot> = emptyList(),
     val widgetsInteractive: Boolean = false,   // locked: widgets are display-only
@@ -227,6 +293,9 @@ data class AppSettings(
         o.put("monthShowList", monthShowList).put("monthListCandles", monthListCandles)
         o.put("monthCompactHeader", monthCompactHeader).put("hebrewDateHebrew", hebrewDateHebrew)
         o.put("clockShowParsha", clockShowParsha).put("zFeedOverlay", zFeedOverlay)
+        o.put("hebChange", hebChange.name).put("hebNightLabel", hebNightLabel).put("homeReturnSec", homeReturnSec)
+        o.put("customEvents", JSONArray().also { a -> customEvents.forEach { a.put(it.toJson()) } })
+        o.put("eventsCalendarId", eventsCalendarId).put("eventsInClock", eventsInClock)
         o.put("widgets", JSONArray().also { a ->
             widgets.forEach {
                 a.put(JSONObject().put("id", it.id).put("heightDp", it.heightDp).put("placement", it.placement.name))
@@ -263,6 +332,10 @@ data class AppSettings(
                 val l = mutableListOf<ZField>()
                 for (i in 0 until zArr.length()) zArr.optJSONObject(i)?.let { j -> ZField.fromJson(j)?.let { l += it } }
                 l
+            }
+            val evs = mutableListOf<CustomEvent>()
+            o.optJSONArray("customEvents")?.let { a ->
+                for (i in 0 until a.length()) a.optJSONObject(i)?.let { j -> CustomEvent.fromJson(j)?.let { evs += it } }
             }
             return AppSettings(
                 cameras = cams,
@@ -312,6 +385,12 @@ data class AppSettings(
                 hebrewDateHebrew = o.optBoolean("hebrewDateHebrew", d.hebrewDateHebrew),
                 clockShowParsha = o.optBoolean("clockShowParsha", d.clockShowParsha),
                 zFeedOverlay = o.optBoolean("zFeedOverlay", d.zFeedOverlay),
+                hebChange = enumOr(o.optString("hebChange"), d.hebChange),
+                hebNightLabel = o.optBoolean("hebNightLabel", d.hebNightLabel),
+                homeReturnSec = o.optInt("homeReturnSec", d.homeReturnSec),
+                customEvents = evs,
+                eventsCalendarId = o.optLong("eventsCalendarId", d.eventsCalendarId),
+                eventsInClock = o.optBoolean("eventsInClock", d.eventsInClock),
                 widgets = widgets,
                 widgetsInteractive = o.optBoolean("widgetsInteractive", d.widgetsInteractive),
                 pin = o.optString("pin", d.pin),
