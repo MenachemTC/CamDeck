@@ -1,0 +1,12 @@
+name: Actions probe
+
+on:
+  pull_request:
+  push:
+    branches: [ ci-probe ]
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "GitHub Actions is running for this repository"
