@@ -2,94 +2,137 @@
 
 package com.menachem.camdeck.ui
 
+import android.annotation.SuppressLint
+import android.content.Context
+import android.view.MotionEvent
+import android.view.ViewGroup
+import android.widget.FrameLayout
 import android.widget.TextView
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.menachem.camdeck.data.AppSettings
+import com.menachem.camdeck.data.Placement
+import com.menachem.camdeck.data.WidgetSlot
 import com.menachem.camdeck.info.CalEvent
 import com.menachem.camdeck.info.CalendarRepository
+import com.menachem.camdeck.info.HebcalMonth
 import com.menachem.camdeck.info.HebrewDate
+import com.menachem.camdeck.info.HolidayItem
+import com.menachem.camdeck.info.Weather
 import com.menachem.camdeck.info.WeatherRepository
 import com.menachem.camdeck.info.ZmanimRepository
 import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
+import java.time.DayOfWeek
 import java.time.LocalDate
 import java.time.LocalDateTime
+import java.time.YearMonth
+import java.time.format.DateTimeFormatter
 import java.time.format.TextStyle
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 import kotlin.math.roundToInt
 
+// ------------------------------------------------------------------ layout plumbing
+
+sealed class PanelItem {
+    data object Weather : PanelItem()
+    data object Month : PanelItem()
+    data object Agenda : PanelItem()
+    data object Zmanim : PanelItem()
+    data class Widget(val slot: WidgetSlot) : PanelItem()
+}
+
+fun panelItems(s: AppSettings, where: Placement): List<PanelItem> {
+    val out = mutableListOf<PanelItem>()
+    if (s.weatherPlacement == where) out += PanelItem.Weather
+    if (s.monthPlacement == where) out += PanelItem.Month
+    if (s.agendaPlacement == where) out += PanelItem.Agenda
+    if (s.zmanimPlacement == where) out += PanelItem.Zmanim
+    s.widgets.filter { it.placement == where }.forEach { out += PanelItem.Widget(it) }
+    return out
+}
+
+/** Vertical, scrollable column of full-size cards beside the camera. */
 @Composable
-fun SidePanel(
-    activity: MainActivity,
-    settings: AppSettings,
-    setupIncomplete: Boolean,
-    onOpenSettings: () -> Unit,
-    modifier: Modifier,
-) {
-    Box(modifier) {
-        Column(
-            Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            if (settings.showClock) ClockCard(settings)
-            if (settings.showWeather) WeatherCard(settings)
-            if (settings.showZmanim) ZmanimCard()
-            if (settings.showCalendar) CalendarCard()
-            if (settings.showWidgets) {
-                settings.widgets.forEach { slot ->
-                    PanelCard(padding = 4.dp) {
-                        AndroidView(
-                            factory = { ctx ->
-                                activity.widgetHost.createView(ctx, slot.id)
-                                    ?: TextView(ctx).apply { text = "Widget unavailable — remove it in Settings" }
-                            },
-                            modifier = Modifier.fillMaxWidth().height(slot.heightDp.dp)
-                        )
-                    }
-                }
-            }
-            if (!settings.showClock) Spacer(Modifier.height(36.dp))
+fun SidePanel(activity: MainActivity, settings: AppSettings, items: List<PanelItem>, modifier: Modifier) {
+    Column(modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        items.forEach { item -> PanelItemView(activity, settings, item, compact = false, modifier = Modifier.fillMaxWidth()) }
+    }
+}
+
+/** Horizontal row of compact cards above or below the camera. */
+@Composable
+fun Strip(activity: MainActivity, settings: AppSettings, items: List<PanelItem>, modifier: Modifier) {
+    Row(modifier, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        items.forEach { item ->
+            PanelItemView(activity, settings, item, compact = true, modifier = Modifier.weight(stripWeight(item)).fillMaxHeight())
         }
-        GearButton(setupIncomplete, onOpenSettings, Modifier.align(Alignment.TopEnd))
+    }
+}
+
+private fun stripWeight(item: PanelItem): Float = when (item) {
+    PanelItem.Weather -> 1.8f
+    PanelItem.Month -> 1.2f
+    else -> 1f
+}
+
+@Composable
+fun PanelItemView(activity: MainActivity, settings: AppSettings, item: PanelItem, compact: Boolean, modifier: Modifier) {
+    when (item) {
+        PanelItem.Weather -> WeatherCard(settings, compact, modifier)
+        PanelItem.Month -> MonthCalendarCard(settings, compact, modifier)
+        PanelItem.Agenda -> AgendaCard(compact, modifier)
+        PanelItem.Zmanim -> ZmanimCard(compact, modifier)
+        is PanelItem.Widget -> WidgetCard(activity, settings, item.slot, compact, modifier)
     }
 }
 
 @Composable
-fun PanelCard(padding: androidx.compose.ui.unit.Dp = 16.dp, content: @Composable ColumnScope.() -> Unit) {
+fun PanelCard(modifier: Modifier = Modifier, padding: Dp = 16.dp, content: @Composable ColumnScope.() -> Unit) {
     Column(
-        Modifier
-            .fillMaxWidth()
+        modifier
             .clip(RoundedCornerShape(20.dp))
             .background(Palette.Card)
             .border(1.dp, Palette.Stroke, RoundedCornerShape(20.dp))
@@ -116,45 +159,75 @@ private fun timePattern(s: AppSettings) = when {
     else -> "h:mm"
 }
 
-private fun isAfterSunset(now: Long): Boolean {
+/** True after today's sunset at the weather location (the Hebrew date has already advanced). */
+private fun isAfterSunset(): Boolean {
     val sunset = WeatherRepository.state.value?.sunset ?: return false
-    val today = LocalDate.now()
-    if (sunset.toLocalDate() != today) return false
+    if (sunset.toLocalDate() != LocalDate.now()) return false
     return LocalDateTime.now().isAfter(sunset)
 }
 
+// ------------------------------------------------------------------ clock
+
+/** Small one-line clock shown above or below the camera. */
 @Composable
-fun ClockCard(s: AppSettings) {
+fun ClockBar(s: AppSettings, updateReady: Boolean, setupIncomplete: Boolean, onOpenSettings: () -> Unit) {
     val now = rememberNow()
     val date = Date(now)
-    PanelCard {
-        Row(verticalAlignment = Alignment.Bottom) {
+    val weather by WeatherRepository.state.collectAsState()
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(Palette.Card)
+            .padding(start = 16.dp, end = 4.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            SimpleDateFormat(timePattern(s), Locale.getDefault()).format(date),
+            color = Palette.Text, fontSize = 26.sp, fontWeight = FontWeight.Light
+        )
+        if (!s.use24h) {
             Text(
-                SimpleDateFormat(timePattern(s), Locale.getDefault()).format(date),
-                color = Palette.Text, fontSize = 64.sp, fontWeight = FontWeight.Light, lineHeight = 66.sp
+                SimpleDateFormat("a", Locale.getDefault()).format(date),
+                color = Palette.TextDim, fontSize = 13.sp, modifier = Modifier.padding(start = 4.dp, top = 6.dp)
             )
-            if (!s.use24h) {
-                Text(
-                    SimpleDateFormat("a", Locale.getDefault()).format(date),
-                    color = Palette.TextDim, fontSize = 20.sp,
-                    modifier = Modifier.padding(start = 6.dp, bottom = 12.dp)
-                )
-            }
         }
+        Spacer(Modifier.width(16.dp))
         Text(
             SimpleDateFormat("EEEE, MMMM d", Locale.getDefault()).format(date),
-            color = Palette.Accent, fontSize = 18.sp, fontWeight = FontWeight.Medium
+            color = Palette.TextDim, fontSize = 16.sp, maxLines = 1
         )
         if (s.showHebrewDate) {
-            val after = isAfterSunset(now)
             Text(
-                HebrewDate.format(now, after) + if (after) "  · after sunset" else "",
-                color = Palette.TextDim, fontSize = 15.sp
+                "  \u00B7  " + HebrewDate.format(now, isAfterSunset()),
+                color = Palette.Accent, fontSize = 16.sp, maxLines = 1
             )
         }
+        Spacer(Modifier.weight(1f))
+        val w = weather
+        if (s.weatherPlacement == Placement.OFF && w != null) {
+            Text(
+                "${WeatherRepository.describe(w.code, w.isDay).first} ${w.temp.roundToInt()}\u00B0",
+                color = Palette.Text, fontSize = 18.sp
+            )
+        }
+        if (updateReady) {
+            Text(
+                "Update ready",
+                color = Color(0xFF00131F), fontSize = 12.sp, fontWeight = FontWeight.Bold,
+                modifier = Modifier
+                    .padding(start = 10.dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(Palette.Good)
+                    .clickable { onOpenSettings() }
+                    .padding(horizontal = 10.dp, vertical = 4.dp)
+            )
+        }
+        GearButton(setupIncomplete, onOpenSettings)
     }
 }
 
+/** Clock pill floating over the video in camera-only layout. */
 @Composable
 fun MiniClockOverlay(s: AppSettings, modifier: Modifier) {
     val now = rememberNow()
@@ -171,99 +244,366 @@ fun MiniClockOverlay(s: AppSettings, modifier: Modifier) {
             color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.Medium
         )
         val w = weather
-        if (s.showWeather && w != null) {
-            Text("${WeatherRepository.describe(w.code, w.isDay).first} ${w.temp.roundToInt()}°", color = Color.White, fontSize = 20.sp)
+        if (s.weatherPlacement != Placement.OFF && w != null) {
+            Text("${WeatherRepository.describe(w.code, w.isDay).first} ${w.temp.roundToInt()}\u00B0", color = Color.White, fontSize = 20.sp)
         }
     }
 }
 
+// ------------------------------------------------------------------ weather (Pixel-style)
+
+private fun weatherGradient(code: Int, isDay: Boolean): Brush {
+    val colors = when {
+        !isDay -> listOf(Color(0xFF16243F), Color(0xFF2C4170))
+        code in 95..99 -> listOf(Color(0xFF353A52), Color(0xFF575C78))
+        code in setOf(71, 73, 75, 77, 85, 86) -> listOf(Color(0xFF6F88A6), Color(0xFFA6BAD0))
+        code in 51..67 || code in 80..82 -> listOf(Color(0xFF41566F), Color(0xFF687F98))
+        code == 3 || code == 45 || code == 48 -> listOf(Color(0xFF56677A), Color(0xFF8595A8))
+        else -> listOf(Color(0xFF2F78D0), Color(0xFF6FAEEA))
+    }
+    return Brush.verticalGradient(colors)
+}
+
+private val OnSky = Color.White
+private val OnSkyDim = Color(0xD9FFFFFF)
+private val RainBlue = Color(0xFFBFE3FF)
+
 @Composable
-fun WeatherCard(s: AppSettings) {
+fun WeatherCard(s: AppSettings, compact: Boolean, modifier: Modifier) {
     val weather by WeatherRepository.state.collectAsState()
     val error by WeatherRepository.error.collectAsState()
     val now = rememberNow()
-    PanelCard {
-        val w = weather
-        if (s.weatherLat == null) {
+    val w = weather
+    if (w == null) {
+        PanelCard(modifier) {
             Text("Weather", color = Palette.Text, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
-            Text("Pick your town in Settings → Weather & calendar.", color = Palette.TextDim, fontSize = 14.sp)
-            return@PanelCard
+            Text(
+                when {
+                    s.weatherLat == null -> "Pick your town in Settings \u2192 Weather & calendar."
+                    error != null -> "Weather unavailable right now."
+                    else -> "Loading weather\u2026"
+                },
+                color = Palette.TextDim, fontSize = 14.sp
+            )
         }
-        if (w == null) {
-            Text(if (error != null) "Weather unavailable" else "Loading weather…", color = Palette.TextDim, fontSize = 15.sp)
-            return@PanelCard
+        return
+    }
+    val shape = RoundedCornerShape(24.dp)
+    Column(
+        modifier
+            .clip(shape)
+            .background(weatherGradient(w.code, w.isDay), shape)
+            .padding(horizontal = 18.dp, vertical = if (compact) 12.dp else 16.dp)
+    ) {
+        WeatherHeader(s, w, compact)
+        Spacer(Modifier.height(if (compact) 8.dp else 14.dp))
+        HourlyRow(s, w, count = if (compact) 8 else 6)
+        if (!compact) {
+            Spacer(Modifier.height(10.dp))
+            Box(Modifier.fillMaxWidth().height(1.dp).background(Color(0x33FFFFFF)))
+            Spacer(Modifier.height(6.dp))
+            DailyList(w)
+            val ageMin = ((now - w.fetchedAt) / 60_000).toInt()
+            Text(
+                (if (ageMin < 1) "Updated just now" else "Updated $ageMin min ago") + "  \u00B7  Open-Meteo",
+                color = if (ageMin > 120) Palette.Warn else Color(0x99FFFFFF),
+                fontSize = 10.sp, modifier = Modifier.padding(top = 6.dp)
+            )
         }
-        val (icon, desc) = WeatherRepository.describe(w.code, w.isDay)
+    }
+}
+
+@Composable
+private fun WeatherHeader(s: AppSettings, w: Weather, compact: Boolean) {
+    val (icon, desc) = WeatherRepository.describe(w.code, w.isDay)
+    val today = w.days.firstOrNull()
+    Row(verticalAlignment = Alignment.Top) {
+        Column(Modifier.weight(1f)) {
+            Text(
+                s.weatherPlace.substringBefore(",").ifBlank { "Weather" },
+                color = OnSkyDim, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                "${w.temp.roundToInt()}\u00B0",
+                color = OnSky, fontSize = if (compact) 44.sp else 56.sp,
+                fontWeight = FontWeight.Light, lineHeight = if (compact) 46.sp else 58.sp
+            )
+        }
+        Column(horizontalAlignment = Alignment.End) {
+            Text(icon, fontSize = if (compact) 32.sp else 40.sp)
+            Text(desc, color = OnSky, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+            if (today != null) {
+                Text("H:${today.max.roundToInt()}\u00B0  L:${today.min.roundToInt()}\u00B0", color = OnSkyDim, fontSize = 13.sp)
+            }
+            if (!compact) Text("Feels like ${w.feelsLike.roundToInt()}\u00B0", color = OnSkyDim, fontSize = 12.sp)
+        }
+    }
+}
+
+@Composable
+private fun HourlyRow(s: AppSettings, w: Weather, count: Int) {
+    val nowHour = LocalDateTime.now().withMinute(0).withSecond(0).withNano(0)
+    val hours = w.hours.filter { !it.time.isBefore(nowHour) }.take(count)
+    if (hours.isEmpty()) return
+    val fmt = DateTimeFormatter.ofPattern(if (s.use24h) "HH:mm" else "h a", Locale.getDefault())
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+        hours.forEachIndexed { i, h ->
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(if (i == 0) "Now" else h.time.format(fmt), color = OnSkyDim, fontSize = 12.sp)
+                Text(WeatherRepository.describe(h.code, h.isDay).first, fontSize = 20.sp)
+                Text("${h.temp.roundToInt()}\u00B0", color = OnSky, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                Text(if (h.precipPct >= 20) "${h.precipPct}%" else " ", color = RainBlue, fontSize = 10.sp)
+            }
+        }
+    }
+}
+
+@Composable
+private fun DailyList(w: Weather) {
+    val days = w.days.take(6)
+    if (days.isEmpty()) return
+    val wMin = days.minOf { it.min }
+    val wMax = days.maxOf { it.max }
+    days.forEachIndexed { i, d ->
+        Row(Modifier.fillMaxWidth().padding(vertical = 3.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                if (i == 0) "Today" else d.date.dayOfWeek.getDisplayName(TextStyle.SHORT, Locale.getDefault()),
+                color = OnSky, fontSize = 14.sp, modifier = Modifier.width(50.dp)
+            )
+            Text(WeatherRepository.describe(d.code).first, fontSize = 18.sp, modifier = Modifier.width(30.dp))
+            Text(if (d.precipPct >= 20) "${d.precipPct}%" else "", color = RainBlue, fontSize = 11.sp, modifier = Modifier.width(34.dp))
+            Text("${d.min.roundToInt()}\u00B0", color = OnSkyDim, fontSize = 13.sp, textAlign = TextAlign.End, modifier = Modifier.width(32.dp))
+            TempBar(d.min, d.max, wMin, wMax, Modifier.weight(1f).padding(horizontal = 8.dp))
+            Text("${d.max.roundToInt()}\u00B0", color = OnSky, fontSize = 13.sp, modifier = Modifier.width(32.dp))
+        }
+    }
+}
+
+/** Week-relative temperature range bar, like the Pixel weather forecast. */
+@Composable
+private fun TempBar(lo: Double, hi: Double, wMin: Double, wMax: Double, modifier: Modifier) {
+    val span = (wMax - wMin).takeIf { it > 0.1 } ?: 1.0
+    val start = ((lo - wMin) / span).toFloat().coerceIn(0f, 1f)
+    val end = ((hi - wMin) / span).toFloat().coerceIn(start, 1f)
+    Row(
+        modifier
+            .height(6.dp)
+            .clip(RoundedCornerShape(3.dp))
+            .background(Color(0x33FFFFFF))
+    ) {
+        if (start > 0.001f) Spacer(Modifier.weight(start))
+        Box(
+            Modifier
+                .weight((end - start).coerceAtLeast(0.03f))
+                .fillMaxHeight()
+                .clip(RoundedCornerShape(3.dp))
+                .background(Brush.horizontalGradient(listOf(Color(0xFF8FD3FF), Color(0xFFFFD27A))))
+        )
+        if (end < 0.999f) Spacer(Modifier.weight(1f - end))
+    }
+}
+
+// ------------------------------------------------------------------ month calendar with Hebrew dates
+
+private data class MonthCell(val date: LocalDate, val hDay: Int, val hMonth: String)
+
+private fun buildCells(ym: YearMonth): List<MonthCell?> {
+    val out = ArrayList<MonthCell?>()
+    repeat(ym.atDay(1).dayOfWeek.value % 7) { out.add(null) }   // weeks start on Sunday
+    for (d in 1..ym.lengthOfMonth()) {
+        val date = ym.atDay(d)
+        val p = HebrewDate.partsOf(date)
+        out.add(MonthCell(date, p.day, p.monthName))
+    }
+    while (out.size % 7 != 0) out.add(null)
+    return out
+}
+
+@Composable
+fun MonthCalendarCard(s: AppSettings, compact: Boolean, modifier: Modifier) {
+    val context = LocalContext.current
+    val today by produceState(LocalDate.now()) {
+        while (true) {
+            delay(60_000)
+            value = LocalDate.now()
+        }
+    }
+    var shown by remember { mutableStateOf(YearMonth.now()) }
+    val thisMonth = YearMonth.from(today)
+    // Browsing another month snaps back after a minute.
+    LaunchedEffect(shown, thisMonth) {
+        if (shown != thisMonth) {
+            delay(60_000)
+            shown = thisMonth
+        }
+    }
+    LaunchedEffect(shown, s.weatherLat, s.weatherLon, s.candleMinutes, today) { HebcalMonth.load(shown, s) }
+    val all by HebcalMonth.data.collectAsState()
+    val items = all[shown.toString()] ?: emptyList()
+    val byDate = remember(items) { items.groupBy { it.date } }
+    var eventDays by remember { mutableStateOf<Set<LocalDate>>(emptySet()) }
+    LaunchedEffect(shown, s.calendarIds, today) { eventDays = CalendarRepository.eventDays(context, shown, s.calendarIds) }
+    val cells = remember(shown) { buildCells(shown) }
+    val hebrewHeader = remember(shown) { HebrewDate.monthRange(shown) }
+
+    PanelCard(modifier, padding = if (compact) 10.dp else 14.dp) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(icon, fontSize = 44.sp)
-            Spacer(Modifier.width(12.dp))
-            Column {
-                Text("${w.temp.roundToInt()}°", color = Palette.Text, fontSize = 40.sp, fontWeight = FontWeight.Light, lineHeight = 42.sp)
-                Text(desc, color = Palette.TextDim, fontSize = 14.sp)
-            }
-        }
-        val today = w.days.firstOrNull()
-        Text(
-            buildString {
-                append("Feels ${w.feelsLike.roundToInt()}°")
-                if (today != null) append("  ·  H ${today.max.roundToInt()}° L ${today.min.roundToInt()}°")
-                append("  ·  ${w.humidity}%")
-            },
-            color = Palette.TextDim, fontSize = 13.sp, modifier = Modifier.padding(top = 6.dp)
-        )
-        Spacer(Modifier.height(10.dp))
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            w.days.drop(1).take(3).forEach { d ->
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text(d.date.dayOfWeek.getDisplayName(TextStyle.SHORT, Locale.getDefault()), color = Palette.TextDim, fontSize = 12.sp)
-                    Text(WeatherRepository.describe(d.code).first, fontSize = 22.sp)
-                    Text("${d.max.roundToInt()}° / ${d.min.roundToInt()}°", color = Palette.Text, fontSize = 13.sp)
-                    if (d.precipPct >= 20) Text("💧${d.precipPct}%", color = Palette.Accent, fontSize = 11.sp)
-                }
-            }
-        }
-        val ageMin = ((now - w.fetchedAt) / 60_000).toInt()
-        Text(
-            (if (ageMin < 1) "Updated just now" else "Updated $ageMin min ago") + "  ·  Open-Meteo",
-            color = if (ageMin > 120) Palette.Warn else Palette.TextDim.copy(alpha = 0.6f),
-            fontSize = 10.sp, modifier = Modifier.padding(top = 8.dp)
-        )
-    }
-}
-
-@Composable
-fun ZmanimCard() {
-    val items by ZmanimRepository.items.collectAsState()
-    PanelCard {
-        Text("Shabbos & Yom Tov", color = Palette.Text, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
-        Spacer(Modifier.height(6.dp))
-        if (items.isEmpty()) {
-            Text("Times appear once a location is set.", color = Palette.TextDim, fontSize = 13.sp)
-        }
-        items.take(6).forEach { z ->
-            Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+            Column(Modifier.weight(1f)) {
                 Text(
-                    z.label, color = if (z.highlight) Palette.Text else Palette.TextDim, fontSize = 14.sp,
-                    modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis
+                    shown.month.getDisplayName(TextStyle.FULL, Locale.getDefault()) + " " + shown.year,
+                    color = Palette.Text, fontSize = if (compact) 15.sp else 17.sp, fontWeight = FontWeight.SemiBold
                 )
-                if (z.value.isNotBlank()) {
-                    Text(z.value, color = if (z.highlight) Palette.Accent else Palette.TextDim, fontSize = 14.sp)
+                Text(hebrewHeader, color = Palette.Accent, fontSize = 12.sp, maxLines = 1)
+            }
+            NavText("\u2039") { shown = shown.minusMonths(1) }
+            if (shown != thisMonth) NavText("Today") { shown = thisMonth }
+            NavText("\u203A") { shown = shown.plusMonths(1) }
+        }
+        Spacer(Modifier.height(4.dp))
+        Row(Modifier.fillMaxWidth()) {
+            val order = listOf(DayOfWeek.SUNDAY, DayOfWeek.MONDAY, DayOfWeek.TUESDAY, DayOfWeek.WEDNESDAY,
+                DayOfWeek.THURSDAY, DayOfWeek.FRIDAY, DayOfWeek.SATURDAY)
+            order.forEach { dow ->
+                Text(
+                    dow.getDisplayName(TextStyle.SHORT, Locale.getDefault()),
+                    color = if (dow == DayOfWeek.SATURDAY) Palette.Accent else Palette.TextDim,
+                    fontSize = 11.sp, textAlign = TextAlign.Center, modifier = Modifier.weight(1f)
+                )
+            }
+        }
+        Column(if (compact) Modifier.weight(1f) else Modifier) {
+            cells.chunked(7).forEach { week ->
+                Row(Modifier.fillMaxWidth().then(if (compact) Modifier.weight(1f) else Modifier.height(46.dp))) {
+                    week.forEachIndexed { col, cell ->
+                        DayCell(
+                            cell = cell,
+                            shabbos = col == 6,
+                            today = today,
+                            holidays = if (cell != null) byDate[cell.date] else null,
+                            hasEvent = cell != null && cell.date in eventDays,
+                            hebrewLetters = s.hebrewLetters,
+                            modifier = Modifier.weight(1f).fillMaxHeight()
+                        )
+                    }
                 }
             }
         }
-        Text("Hebcal", color = Palette.TextDim.copy(alpha = 0.6f), fontSize = 10.sp, modifier = Modifier.padding(top = 6.dp))
+        if (!compact) HolidayList(items, today)
     }
 }
 
 @Composable
-fun CalendarCard() {
+private fun NavText(label: String, onClick: () -> Unit) {
+    Text(
+        label, color = Palette.TextDim, fontSize = if (label.length == 1) 22.sp else 13.sp,
+        modifier = Modifier
+            .clip(RoundedCornerShape(8.dp))
+            .clickable { onClick() }
+            .padding(horizontal = 8.dp, vertical = 2.dp)
+    )
+}
+
+@Composable
+private fun DayCell(
+    cell: MonthCell?,
+    shabbos: Boolean,
+    today: LocalDate,
+    holidays: List<HolidayItem>?,
+    hasEvent: Boolean,
+    hebrewLetters: Boolean,
+    modifier: Modifier,
+) {
+    Box(modifier.padding(1.dp)) {
+        if (cell != null) {
+            val isToday = cell.date == today
+            val major = holidays?.any { it.major } == true
+            val holiday = holidays?.any { it.category == "holiday" } == true
+            val roshChodesh = holidays?.any { it.category == "roshchodesh" } == true
+            val bg = when {
+                isToday -> Palette.Accent.copy(alpha = 0.25f)
+                major -> Palette.Accent2.copy(alpha = 0.20f)
+                shabbos -> Palette.CardHi
+                else -> Color.Transparent
+            }
+            Column(
+                Modifier
+                    .fillMaxSize()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(bg)
+                    .padding(horizontal = 4.dp, vertical = 2.dp)
+            ) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
+                    Text(
+                        "${cell.date.dayOfMonth}",
+                        color = if (isToday) Palette.Accent else Palette.Text,
+                        fontSize = 13.sp,
+                        fontWeight = if (isToday) FontWeight.Bold else FontWeight.Normal,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Text(
+                        when {
+                            cell.hDay == 1 -> cell.hMonth.take(5)
+                            hebrewLetters -> HebrewDate.gematria(cell.hDay)
+                            else -> "${cell.hDay}"
+                        },
+                        color = if (cell.hDay == 1) Palette.Accent2 else Palette.TextDim,
+                        fontSize = 10.sp, maxLines = 1
+                    )
+                }
+                Spacer(Modifier.weight(1f))
+                Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                    if (holiday) Dot(Palette.Accent2)
+                    if (roshChodesh) Dot(Palette.Accent)
+                    if (hasEvent) Dot(Palette.Good)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun Dot(color: Color) {
+    Box(Modifier.size(5.dp).background(color, CircleShape))
+}
+
+/** This month's upcoming holidays, Rosh Chodesh, next candle lighting, havdalah and parsha. */
+@Composable
+private fun HolidayList(items: List<HolidayItem>, today: LocalDate) {
+    val shown = mutableListOf<HolidayItem>()
+    val seen = mutableSetOf<String>()
+    for (h in items) {
+        if (h.date.isBefore(today)) continue
+        when (h.category) {
+            "candles", "havdalah", "parashat" -> if (seen.add(h.category)) shown += h
+            "holiday", "roshchodesh" -> shown += h
+        }
+        if (shown.size >= 7) break
+    }
+    if (shown.isEmpty()) return
+    Spacer(Modifier.height(8.dp))
+    val fmt = DateTimeFormatter.ofPattern("EEE d", Locale.getDefault())
+    shown.forEach { h ->
+        Row(Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
+            Text(h.date.format(fmt), color = Palette.TextDim, fontSize = 12.sp, modifier = Modifier.width(52.dp))
+            Text(
+                h.title, color = if (h.major) Palette.Accent2 else Palette.Text, fontSize = 13.sp,
+                maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f)
+            )
+        }
+    }
+}
+
+// ------------------------------------------------------------------ agenda, zmanim
+
+@Composable
+fun AgendaCard(compact: Boolean, modifier: Modifier) {
     val context = LocalContext.current
     val events by CalendarRepository.events.collectAsState()
-    PanelCard {
+    PanelCard(modifier) {
         Text("Coming up", color = Palette.Text, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
         Spacer(Modifier.height(6.dp))
         if (!CalendarRepository.hasPermission(context)) {
-            Text("Allow calendar access in Settings → Weather & calendar.", color = Palette.TextDim, fontSize = 13.sp)
+            Text("Allow calendar access in Settings \u2192 Weather & calendar.", color = Palette.TextDim, fontSize = 13.sp)
             return@PanelCard
         }
         if (events.isEmpty()) {
@@ -271,10 +611,10 @@ fun CalendarCard() {
             return@PanelCard
         }
         var lastHeader = ""
-        events.take(8).forEach { ev ->
+        events.take(if (compact) 4 else 8).forEach { ev ->
             val header = dayHeader(ev)
             if (header != lastHeader) {
-                Text(header, color = Palette.Accent, fontSize = 12.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 6.dp))
+                Text(header, color = Palette.Accent, fontSize = 12.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 4.dp))
                 lastHeader = header
             }
             EventRow(ev)
@@ -318,5 +658,61 @@ private fun EventRow(ev: CalEvent) {
                 color = Palette.TextDim, fontSize = 12.sp
             )
         }
+    }
+}
+
+@Composable
+fun ZmanimCard(compact: Boolean, modifier: Modifier) {
+    val items by ZmanimRepository.items.collectAsState()
+    PanelCard(modifier) {
+        Text("Shabbos & Yom Tov", color = Palette.Text, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+        Spacer(Modifier.height(6.dp))
+        if (items.isEmpty()) {
+            Text("Times appear once a location is set.", color = Palette.TextDim, fontSize = 13.sp)
+        }
+        items.take(if (compact) 4 else 6).forEach { z ->
+            Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text(
+                    z.label, color = if (z.highlight) Palette.Text else Palette.TextDim, fontSize = 14.sp,
+                    modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis
+                )
+                if (z.value.isNotBlank()) {
+                    Text(z.value, color = if (z.highlight) Palette.Accent else Palette.TextDim, fontSize = 14.sp)
+                }
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ Android widgets (locked by default)
+
+/** Wraps a widget; while locked, taps never reach it, so it can't open other apps. */
+class TouchBlockFrame(context: Context) : FrameLayout(context) {
+    var blockTouches: Boolean = true
+
+    override fun onInterceptTouchEvent(ev: MotionEvent): Boolean = blockTouches || super.onInterceptTouchEvent(ev)
+
+    @SuppressLint("ClickableViewAccessibility")
+    override fun onTouchEvent(event: MotionEvent): Boolean = if (blockTouches) false else super.onTouchEvent(event)
+}
+
+@Composable
+private fun WidgetCard(activity: MainActivity, s: AppSettings, slot: WidgetSlot, compact: Boolean, modifier: Modifier) {
+    val viewModifier = if (compact) Modifier.fillMaxSize() else Modifier.fillMaxWidth().height(slot.heightDp.dp)
+    PanelCard(modifier, padding = 4.dp) {
+        AndroidView(
+            factory = { ctx ->
+                TouchBlockFrame(ctx).apply {
+                    val child = activity.widgetHost.createView(ctx, slot.id)
+                        ?: TextView(ctx).apply {
+                            text = "Widget unavailable \u2014 remove it in Settings"
+                            setTextColor(android.graphics.Color.LTGRAY)
+                        }
+                    addView(child, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+                }
+            },
+            update = { frame -> frame.blockTouches = !s.widgetsInteractive },
+            modifier = viewModifier
+        )
     }
 }

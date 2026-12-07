@@ -38,6 +38,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -64,9 +65,11 @@ import com.menachem.camdeck.AppState
 import com.menachem.camdeck.BuildConfig
 import com.menachem.camdeck.data.AppSettings
 import com.menachem.camdeck.data.CameraConfig
+import com.menachem.camdeck.data.ClockPlacement
 import com.menachem.camdeck.data.LayoutMode
 import com.menachem.camdeck.data.OrientationMode
 import com.menachem.camdeck.data.PanelSide
+import com.menachem.camdeck.data.Placement
 import com.menachem.camdeck.data.PlayerEngine
 import com.menachem.camdeck.data.Prefs
 import com.menachem.camdeck.data.ScaleMode
@@ -76,10 +79,12 @@ import com.menachem.camdeck.info.Place
 import com.menachem.camdeck.info.WeatherRepository
 import com.menachem.camdeck.info.ZmanimRepository
 import com.menachem.camdeck.kiosk.KioskHelper
+import com.menachem.camdeck.update.UpdateManager
 import com.menachem.camdeck.util.EventLog
 import com.menachem.camdeck.util.NetUtil
 import kotlinx.coroutines.launch
 import org.json.JSONObject
+import kotlin.math.roundToInt
 
 private enum class Section(val title: String, val icon: String) {
     CAMERAS("Cameras", "\uD83D\uDCF9"),
@@ -87,10 +92,13 @@ private enum class Section(val title: String, val icon: String) {
     INFO("Weather & calendar", "\u26C5"),
     WIDGETS("Widgets", "\uD83E\uDDE9"),
     KIOSK("Always on", "\uD83D\uDD12"),
+    UPDATES("Updates", "\u2B06\uFE0F"),
     DIAGNOSTICS("Diagnostics", "\uD83E\uDE7A"),
     BACKUP("Backup", "\uD83D\uDCBE"),
     ABOUT("About", "\u2139\uFE0F"),
 }
+
+private val placementOptions = Placement.entries.map { it to it.label }
 
 @Composable
 fun SettingsScreen(activity: MainActivity, settings: AppSettings, onClose: () -> Unit) {
@@ -147,6 +155,7 @@ fun SettingsScreen(activity: MainActivity, settings: AppSettings, onClose: () ->
                 Section.INFO -> InfoSection(activity, settings)
                 Section.WIDGETS -> WidgetsSection(activity, settings)
                 Section.KIOSK -> KioskSection(activity, settings)
+                Section.UPDATES -> UpdatesSection(activity, settings)
                 Section.DIAGNOSTICS -> DiagnosticsSection(activity)
                 Section.BACKUP -> BackupSection(activity, settings)
                 Section.ABOUT -> AboutSection()
@@ -308,7 +317,6 @@ private fun CameraEditDialog(
                     OutlinedButton(onClick = {
                         testResult = "Testing\u2026"
                         scope.launch {
-                            // Test the address that will actually be played.
                             val ep = NetUtil.endpoint(NetUtil.effectiveUrl(c.url, c.autoRtsp))
                             testResult = if (ep == null) "That URL can't be parsed." else {
                                 val err = NetUtil.tcpProbe(ep, 3000)
@@ -343,15 +351,19 @@ private fun DisplaySection(s: AppSettings) {
     SectionHeader("Display")
     SettingsCard {
         ChoiceRow("Layout", LayoutMode.entries.map { it to it.label }, s.layout) { v -> Prefs.update { it.copy(layout = v) } }
-        ChoiceRow("Info panel side", PanelSide.entries.map { it to it.label }, s.panelSide) { v -> Prefs.update { it.copy(panelSide = v) } }
-        SliderRow("Info panel width", s.panelWidthPct, 20..45, 1, { "$it%" }) { v -> Prefs.update { it.copy(panelWidthPct = v) } }
+        ChoiceRow("Side panel", PanelSide.entries.map { it to it.label }, s.panelSide) { v -> Prefs.update { it.copy(panelSide = v) } }
+        SliderRow("Side panel width", s.panelWidthPct, 20..45, 1, { "$it%" }) { v -> Prefs.update { it.copy(panelWidthPct = v) } }
+        SliderRow("Height of cards above/below the camera", s.stripHeightDp, 120..400, 10, { "$it dp" }) { v ->
+            Prefs.update { it.copy(stripHeightDp = v) }
+        }
+        Hint("Choose where each card goes in Weather & calendar and in Widgets.")
         ChoiceRow("Orientation", OrientationMode.entries.map { it to it.label }, s.orientation) { v -> Prefs.update { it.copy(orientation = v) } }
     }
     SettingsCard {
-        SwitchRow("Clock", null, s.showClock) { v -> Prefs.update { it.copy(showClock = v) } }
+        ChoiceRow("Clock", ClockPlacement.entries.map { it to it.label }, s.clockPlacement) { v -> Prefs.update { it.copy(clockPlacement = v) } }
         SwitchRow("24-hour time", null, s.use24h) { v -> Prefs.update { it.copy(use24h = v) } }
         SwitchRow("Show seconds", null, s.showSeconds) { v -> Prefs.update { it.copy(showSeconds = v) } }
-        SwitchRow("Hebrew date", "Calculated on the tablet. Advances at sunset when a weather location is set.", s.showHebrewDate) { v ->
+        SwitchRow("Hebrew date next to the clock", "Advances at sunset for the weather location.", s.showHebrewDate) { v ->
             Prefs.update { it.copy(showHebrewDate = v) }
         }
     }
@@ -388,16 +400,19 @@ private fun InfoSection(activity: MainActivity, s: AppSettings) {
     val tick by AppState.resumeTick.collectAsState()
     var permTick by remember { mutableStateOf(0) }
     val hasCal = remember(tick, permTick) { CalendarRepository.hasPermission(activity) }
-    val calPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        permTick++
-        if (granted) Prefs.update { it.copy(showCalendar = true) }
-    }
+    val calPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { permTick++ }
     LaunchedEffect(hasCal) { if (hasCal) calendars = CalendarRepository.calendars(activity) }
 
-    SectionHeader("Weather", "Open-Meteo: free, no account, no ads, no tracking.")
+    SectionHeader("Where each card goes", "Side panel, above the camera, below the camera, or hidden.")
     SettingsCard {
-        SwitchRow("Show weather", null, s.showWeather) { v -> Prefs.update { it.copy(showWeather = v) } }
-        ChoiceRow("Units", listOf(true to "\u00B0F, mph", false to "\u00B0C, km/h"), s.fahrenheit) { v -> Prefs.update { it.copy(fahrenheit = v) } }
+        ChoiceRow("Weather", placementOptions, s.weatherPlacement) { v -> Prefs.update { it.copy(weatherPlacement = v) } }
+        ChoiceRow("Month calendar with Hebrew dates", placementOptions, s.monthPlacement) { v -> Prefs.update { it.copy(monthPlacement = v) } }
+        ChoiceRow("Upcoming events", placementOptions, s.agendaPlacement) { v -> Prefs.update { it.copy(agendaPlacement = v) } }
+        ChoiceRow("Shabbos & Yom Tov times", placementOptions, s.zmanimPlacement) { v -> Prefs.update { it.copy(zmanimPlacement = v) } }
+    }
+
+    SectionHeader("Location", "Used for weather, sunset (Hebrew date), candle lighting and holidays. Open-Meteo and Hebcal: free, no ads.")
+    SettingsCard {
         Text(
             if (s.weatherPlace.isBlank()) "Location: not set" else "Location: ${s.weatherPlace}",
             color = Palette.Text, fontSize = 15.sp, modifier = Modifier.padding(vertical = 6.dp)
@@ -432,17 +447,28 @@ private fun InfoSection(activity: MainActivity, s: AppSettings) {
                     .padding(vertical = 8.dp)
             )
         }
+        ChoiceRow("Units", listOf(true to "\u00B0F, mph", false to "\u00B0C, km/h"), s.fahrenheit) { v -> Prefs.update { it.copy(fahrenheit = v) } }
     }
 
-    SectionHeader("Calendar", "Read-only. Shows events from calendars synced to this tablet (Samsung, Google\u2026).")
+    SectionHeader("Month calendar")
+    SettingsCard {
+        SwitchRow("Hebrew day numbers in letters", "Shows \u05D6\u05F3 instead of 7. The first of each Hebrew month shows its name.", s.hebrewLetters) { v ->
+            Prefs.update { it.copy(hebrewLetters = v) }
+        }
+        Hint("Holidays, Rosh Chodesh, candle lighting and the parsha come from Hebcal for your location. A location in Israel switches to the Israeli schedule automatically. Purple dot: holiday \u00B7 blue: Rosh Chodesh \u00B7 green: your own events.")
+        ChoiceRow("Candle lighting before sunset", listOf(18 to "18 min", 20 to "20 min", 22 to "22 min", 30 to "30 min", 40 to "40 min"), s.candleMinutes) { v ->
+            Prefs.update { it.copy(candleMinutes = v) }
+        }
+    }
+
+    SectionHeader("Your calendar events", "Read-only. From calendars synced to this tablet (Samsung, Google\u2026). Shown as dots on the month and in Upcoming events.")
     SettingsCard {
         if (!hasCal) {
-            CheckRow("Calendar access", "Needed to read upcoming events", false, "Allow") {
+            CheckRow("Calendar access", "Needed to read your events", false, "Allow") {
                 calPermission.launch(Manifest.permission.READ_CALENDAR)
             }
         } else {
-            SwitchRow("Show upcoming events", null, s.showCalendar) { v -> Prefs.update { it.copy(showCalendar = v) } }
-            SliderRow("Days ahead", s.calendarDays, 1..14, 1, { "$it" }) { v -> Prefs.update { it.copy(calendarDays = v) } }
+            SliderRow("Upcoming events: days ahead", s.calendarDays, 1..14, 1, { "$it" }) { v -> Prefs.update { it.copy(calendarDays = v) } }
             if (calendars.isNotEmpty()) {
                 Text("Calendars (none ticked = all)", color = Palette.TextDim, fontSize = 13.sp, modifier = Modifier.padding(top = 6.dp))
                 calendars.forEach { cal ->
@@ -456,15 +482,6 @@ private fun InfoSection(activity: MainActivity, s: AppSettings) {
                 }
             }
         }
-        Hint("Prefer Samsung's own look? Add the Samsung Calendar widget in the Widgets section instead.")
-    }
-
-    SectionHeader("Shabbos & Yom Tov times", "From Hebcal (free, nonprofit, no ads). Uses the weather location.")
-    SettingsCard {
-        SwitchRow("Show candle lighting, havdalah and parsha", null, s.showZmanim) { v -> Prefs.update { it.copy(showZmanim = v) } }
-        ChoiceRow("Candle lighting before sunset", listOf(18 to "18 min", 20 to "20 min", 22 to "22 min", 30 to "30 min", 40 to "40 min"), s.candleMinutes) { v ->
-            Prefs.update { it.copy(candleMinutes = v) }
-        }
     }
 }
 
@@ -473,9 +490,13 @@ private fun InfoSection(activity: MainActivity, s: AppSettings) {
 @Composable
 private fun WidgetsSection(activity: MainActivity, s: AppSettings) {
     var picking by remember { mutableStateOf(false) }
-    SectionHeader("Widgets", "Any Android home-screen widget (Samsung Calendar month view, Google weather, world clocks\u2026) can live in the info panel.")
+    SectionHeader("Widgets", "Any Android home-screen widget (Samsung Calendar, Google weather, world clocks\u2026) can sit beside, above or below the camera.")
     SettingsCard {
-        SwitchRow("Show widgets in the panel", null, s.showWidgets) { v -> Prefs.update { it.copy(showWidgets = v) } }
+        SwitchRow(
+            "Allow tapping widgets",
+            "Off (locked): widgets are display-only, so a tap can't open another app and leave the display. Turn on briefly if a widget needs a tap to set up.",
+            s.widgetsInteractive
+        ) { v -> Prefs.update { it.copy(widgetsInteractive = v) } }
     }
     s.widgets.forEach { slot ->
         val info = remember(slot.id) { activity.widgetHost.manager.getAppWidgetInfo(slot.id) }
@@ -487,8 +508,13 @@ private fun WidgetsSection(activity: MainActivity, s: AppSettings) {
                 }
                 IconButton(onClick = { activity.widgetHost.remove(slot.id) }) { Icon(Icons.Filled.Delete, "Remove", tint = Palette.Bad) }
             }
-            SliderRow("Height", slot.heightDp, 80..500, 10, { "$it dp" }) { v ->
-                Prefs.update { st -> st.copy(widgets = st.widgets.map { if (it.id == slot.id) it.copy(heightDp = v) else it }) }
+            ChoiceRow("Position", placementOptions, slot.placement) { v ->
+                Prefs.update { st -> st.copy(widgets = st.widgets.map { if (it.id == slot.id) it.copy(placement = v) else it }) }
+            }
+            if (slot.placement == Placement.SIDE) {
+                SliderRow("Height in side panel", slot.heightDp, 80..500, 10, { "$it dp" }) { v ->
+                    Prefs.update { st -> st.copy(widgets = st.widgets.map { if (it.id == slot.id) it.copy(heightDp = v) else it }) }
+                }
             }
         }
     }
@@ -642,7 +668,7 @@ private fun KioskSection(activity: MainActivity, s: AppSettings) {
     SettingsCard {
         CheckRow(
             "Device owner",
-            if (owner) "Active. CamDeck re-pins itself after every boot, stays the Home app, and keeps the screen on while charging."
+            if (owner) "Active. CamDeck re-pins itself after every boot, stays the Home app, keeps the screen on while charging, and installs updates without a prompt."
             else "Optional. Gives true kiosk mode that survives reboots without any prompts. Set up once with adb.",
             owner, null
         ) {}
@@ -671,12 +697,101 @@ private fun KioskSection(activity: MainActivity, s: AppSettings) {
     }
 }
 
+// ---------------------------------------------------------------- Updates
+
+@Composable
+private fun UpdatesSection(activity: MainActivity, s: AppSettings) {
+    val state by UpdateManager.state.collectAsState()
+    val tick by AppState.resumeTick.collectAsState()
+    val canInstall = remember(tick) { UpdateManager.canInstall(activity) }
+    var repoDraft by remember(s.updateRepo) { mutableStateOf(s.updateRepo) }
+    var tokenDraft by remember { mutableStateOf("") }
+
+    SectionHeader("Updates", "Installs new builds straight from your GitHub releases.")
+    SettingsCard {
+        Text("Installed: ${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE})", color = Palette.Text, fontSize = 16.sp)
+        val st = state
+        val statusText = when (st) {
+            UpdateManager.State.Idle -> "Not checked yet."
+            UpdateManager.State.Checking -> "Checking GitHub\u2026"
+            is UpdateManager.State.UpToDate -> "Up to date. Latest release is ${st.latestTag}."
+            is UpdateManager.State.Available -> "Update available: ${st.release.tag}"
+            is UpdateManager.State.Downloading -> "Downloading ${st.release.tag}\u2026 ${(st.progress * 100).roundToInt()}%"
+            is UpdateManager.State.Installing -> st.message
+            is UpdateManager.State.Error -> "Problem: ${st.message}"
+        }
+        Text(
+            statusText,
+            color = if (st is UpdateManager.State.Error) Palette.Bad else Palette.TextDim,
+            fontSize = 14.sp, modifier = Modifier.padding(vertical = 6.dp)
+        )
+        if (st is UpdateManager.State.Downloading) {
+            LinearProgressIndicator(progress = { st.progress }, modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp))
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            OutlinedButton(onClick = { UpdateManager.startCheck(Prefs.current) }) { Text("Check now") }
+            if (st is UpdateManager.State.Available) {
+                Button(onClick = {
+                    if (!UpdateManager.canInstall(activity)) {
+                        KioskHelper.openExternal(activity, UpdateManager.permissionIntent(activity))
+                    } else {
+                        UpdateManager.startInstall(activity, Prefs.current, st.release)
+                    }
+                }) { Text("Download & install ${st.release.tag}") }
+            }
+        }
+    }
+    SettingsCard {
+        CheckRow(
+            "Allow CamDeck to install updates",
+            "Android's \"Install unknown apps\" permission for CamDeck.",
+            canInstall, if (canInstall) null else "Allow"
+        ) { KioskHelper.openExternal(activity, UpdateManager.permissionIntent(activity)) }
+        ThinDivider()
+        SwitchRow(
+            "Install updates automatically",
+            "Checks every 6 hours. Without device-owner mode, Android still shows an Update prompt you need to tap.",
+            s.autoUpdate
+        ) { v -> Prefs.update { it.copy(autoUpdate = v) } }
+    }
+    SettingsCard {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(
+                repoDraft, { repoDraft = it.trim() },
+                label = { Text("GitHub repository (owner/name)") }, singleLine = true, modifier = Modifier.weight(1f)
+            )
+            Spacer(Modifier.width(10.dp))
+            Button(onClick = { Prefs.update { it.copy(updateRepo = repoDraft) } }, enabled = repoDraft != s.updateRepo && repoDraft.contains('/')) { Text("Save") }
+        }
+        Spacer(Modifier.height(8.dp))
+        Text(
+            if (s.updateToken.isBlank()) "Access token: none (only works for a public repository)" else "Access token: saved",
+            color = Palette.Text, fontSize = 15.sp
+        )
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(
+                tokenDraft, { tokenDraft = it.trim() },
+                label = { Text("Access token for a private repository") }, singleLine = true,
+                visualTransformation = PasswordVisualTransformation(),
+                modifier = Modifier.weight(1f)
+            )
+            Spacer(Modifier.width(10.dp))
+            Button(onClick = { Prefs.update { it.copy(updateToken = tokenDraft) }; tokenDraft = "" }, enabled = tokenDraft.isNotBlank()) { Text("Save") }
+            if (s.updateToken.isNotBlank()) {
+                Spacer(Modifier.width(6.dp))
+                TextButton(onClick = { Prefs.update { it.copy(updateToken = "") } }) { Text("Remove") }
+            }
+        }
+        Hint("For a private repository, create a fine-grained token on GitHub (Settings \u2192 Developer settings \u2192 Fine-grained tokens) with access to only this repository and \"Contents: Read-only\". The token stays on this tablet and is left out of settings exports.")
+    }
+}
+
 // ---------------------------------------------------------------- Diagnostics
 
 @Composable
 private fun DiagnosticsSection(activity: MainActivity) {
     val lines by EventLog.flow.collectAsState()
-    SectionHeader("Diagnostics", "Boots, reconnects, stalls and crashes, newest first. Stream tokens are shortened.")
+    SectionHeader("Diagnostics", "Boots, reconnects, stalls, updates and crashes, newest first. Stream tokens are shortened.")
     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         OutlinedButton(onClick = {
             val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, EventLog.asText())
@@ -699,9 +814,9 @@ private fun BackupSection(activity: MainActivity, s: AppSettings) {
     var importText by remember { mutableStateOf("") }
     SectionHeader("Backup", "Save your cameras and layout so a reinstall or a second tablet takes seconds.")
     SettingsCard {
-        Hint("The export includes your stream URLs (and their tokens). Keep it private.")
+        Hint("The export includes your stream URLs (and their tokens), but not the GitHub token. Keep it private.")
         OutlinedButton(onClick = {
-            val json = s.copy(widgets = emptyList()).toJson().toString(2)
+            val json = s.copy(widgets = emptyList(), updateToken = "").toJson().toString(2)
             val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, json)
             KioskHelper.openExternal(activity, Intent.createChooser(send, "Export CamDeck settings"))
         }) { Text("Export settings") }
@@ -714,7 +829,7 @@ private fun BackupSection(activity: MainActivity, s: AppSettings) {
         Button(onClick = {
             try {
                 val parsed = AppSettings.fromJson(JSONObject(importText))
-                Prefs.update { cur -> parsed.copy(widgets = cur.widgets) }
+                Prefs.update { cur -> parsed.copy(widgets = cur.widgets, updateToken = cur.updateToken) }
                 importText = ""
                 Toast.makeText(activity, "Settings imported", Toast.LENGTH_SHORT).show()
             } catch (e: Exception) {
@@ -731,8 +846,8 @@ private fun AboutSection() {
     SectionHeader("About CamDeck", "Version ${BuildConfig.VERSION_NAME}")
     SettingsCard {
         Hint("Video: libVLC (VideoLAN, LGPL-2.1) and Media3 ExoPlayer (Google, Apache-2.0), used as published libraries.")
-        Hint("Weather: Open-Meteo.com (CC BY 4.0). Shabbos times: Hebcal.com (CC BY 4.0). Hebrew date: Android ICU.")
-        Hint("No ads, no analytics. The only network traffic is your camera streams, Open-Meteo, and Hebcal if enabled.")
+        Hint("Weather: Open-Meteo.com (CC BY 4.0). Jewish calendar: Hebcal.com (CC BY 4.0) and Android ICU for Hebrew dates.")
+        Hint("No ads, no analytics. Network traffic: your camera streams, Open-Meteo, Hebcal, and GitHub when checking for updates.")
     }
     Box(Modifier.fillMaxWidth())
 }

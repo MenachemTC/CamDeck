@@ -51,8 +51,11 @@ import androidx.compose.ui.viewinterop.AndroidView
 import com.menachem.camdeck.AppState
 import com.menachem.camdeck.data.AppSettings
 import com.menachem.camdeck.data.CameraConfig
+import com.menachem.camdeck.data.ClockPlacement
 import com.menachem.camdeck.data.LayoutMode
 import com.menachem.camdeck.data.PanelSide
+import com.menachem.camdeck.data.Placement
+import com.menachem.camdeck.data.Prefs
 import com.menachem.camdeck.info.CalendarRepository
 import com.menachem.camdeck.info.WeatherRepository
 import com.menachem.camdeck.info.ZmanimRepository
@@ -60,6 +63,7 @@ import com.menachem.camdeck.kiosk.KioskHelper
 import com.menachem.camdeck.player.CameraSession
 import com.menachem.camdeck.player.StreamState
 import com.menachem.camdeck.player.StreamStatus
+import com.menachem.camdeck.update.UpdateManager
 import com.menachem.camdeck.util.NetworkMonitor
 import kotlinx.coroutines.delay
 import kotlin.math.ceil
@@ -71,25 +75,39 @@ fun Dashboard(activity: MainActivity, settings: AppSettings, onOpenSettings: () 
     var focusedId by remember { mutableStateOf<String?>(null) }
     val online by NetworkMonitor.online.collectAsState()
 
-    // Background refresh loops for the info panel (one place, regardless of layout).
-    LaunchedEffect(settings.weatherLat, settings.weatherLon, settings.fahrenheit, settings.showWeather, online) {
+    // Background refresh loops for the cards.
+    LaunchedEffect(settings.weatherLat, settings.weatherLon, settings.fahrenheit, online) {
         while (true) {
-            if (settings.showWeather || settings.showHebrewDate) WeatherRepository.refresh(settings)
-            delay(30 * 60_000L)
+            WeatherRepository.refresh(settings)   // also gives sunset for the Hebrew date
+            delay(20 * 60_000L)
         }
     }
-    LaunchedEffect(settings.weatherLat, settings.weatherLon, settings.candleMinutes, settings.showZmanim, online) {
+    LaunchedEffect(settings.weatherLat, settings.weatherLon, settings.candleMinutes, settings.zmanimPlacement, online) {
         while (true) {
-            if (settings.showZmanim) ZmanimRepository.refresh(settings)
+            if (settings.zmanimPlacement != Placement.OFF) ZmanimRepository.refresh(settings)
             delay(6 * 3600_000L)
         }
     }
-    LaunchedEffect(settings.showCalendar, settings.calendarIds, settings.calendarDays) {
+    LaunchedEffect(settings.agendaPlacement, settings.calendarIds, settings.calendarDays) {
         while (true) {
-            if (settings.showCalendar) CalendarRepository.refresh(context, settings)
+            if (settings.agendaPlacement != Placement.OFF) CalendarRepository.refresh(context, settings)
             delay(5 * 60_000L)
         }
     }
+    // Update check: 2 minutes after start, then every 6 hours.
+    LaunchedEffect(settings.updateRepo, settings.updateToken, settings.autoUpdate) {
+        delay(120_000)
+        while (true) {
+            val current = Prefs.current
+            val rel = UpdateManager.check(current, quiet = true)
+            if (rel != null && current.autoUpdate && UpdateManager.canInstall(context)) {
+                UpdateManager.startInstall(context, current, rel)
+            }
+            delay(6 * 3600_000L)
+        }
+    }
+    val updateState by UpdateManager.state.collectAsState()
+    val updateReady = updateState is UpdateManager.State.Available
 
     // Small dot on the gear when setup is incomplete.
     val tick by AppState.resumeTick.collectAsState()
@@ -98,42 +116,63 @@ fun Dashboard(activity: MainActivity, settings: AppSettings, onOpenSettings: () 
             !KioskHelper.ignoresBatteryOptimizations(context)
     }
 
-    val showPanel = settings.layout == LayoutMode.SIDE_PANEL &&
-        (settings.showClock || settings.showWeather || settings.showCalendar || settings.showZmanim ||
-            (settings.showWidgets && settings.widgets.isNotEmpty()))
-
     BoxWithConstraints(Modifier.fillMaxSize().background(Palette.Bg)) {
-        // Read the constraints here; nested Row/Column scopes can't see BoxWithConstraints' receiver.
+        // Read constraints here; nested Row/Column scopes can't see BoxWithConstraints' receiver.
         val boxWidth = maxWidth
         val landscape = maxWidth >= maxHeight
         val panelWidth = boxWidth * (settings.panelWidthPct.coerceIn(20, 50) / 100f)
-        val portraitCameraHeight = boxWidth * 0.66f
-        if (!showPanel) {
-            CameraArea(
-                cams, focusedId, { focusedId = it }, settings, landscape, onOpenSettings,
-                Modifier.fillMaxSize().padding(if (settings.layout == LayoutMode.FULLSCREEN) 0.dp else 8.dp)
-            )
-            if (settings.layout == LayoutMode.FULLSCREEN && settings.showClock) {
-                MiniClockOverlay(settings, Modifier.align(Alignment.BottomEnd).padding(16.dp))
+        val portraitCameraHeight = boxWidth * 0.62f
+        val stripHeight = settings.stripHeightDp.coerceIn(100, 420).dp
+
+        if (settings.layout == LayoutMode.FULLSCREEN) {
+            CameraArea(cams, focusedId, { focusedId = it }, settings, landscape, onOpenSettings, Modifier.fillMaxSize())
+            if (settings.clockPlacement != ClockPlacement.OFF) {
+                MiniClockOverlay(
+                    settings,
+                    Modifier
+                        .align(if (settings.clockPlacement == ClockPlacement.TOP) Alignment.TopStart else Alignment.BottomEnd)
+                        .padding(16.dp)
+                )
             }
             GearButton(setupIncomplete, onOpenSettings, Modifier.align(Alignment.TopEnd).padding(8.dp).alpha(0.35f))
-        } else if (landscape) {
-            Row(Modifier.fillMaxSize().padding(10.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                if (settings.panelSide == PanelSide.LEFT) {
-                    SidePanel(activity, settings, setupIncomplete, onOpenSettings, Modifier.width(panelWidth).fillMaxHeight())
+        } else {
+            val side = panelItems(settings, Placement.SIDE)
+            val top = panelItems(settings, Placement.TOP)
+            val bottom = panelItems(settings, Placement.BOTTOM)
+            val clockTop = settings.clockPlacement == ClockPlacement.TOP
+            val clockBottom = settings.clockPlacement == ClockPlacement.BOTTOM
+
+            if (landscape) {
+                Row(Modifier.fillMaxSize().padding(10.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (side.isNotEmpty() && settings.panelSide == PanelSide.LEFT) {
+                        SidePanel(activity, settings, side, Modifier.width(panelWidth).fillMaxHeight())
+                    }
+                    Column(Modifier.weight(1f).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        if (clockTop) ClockBar(settings, updateReady, setupIncomplete, onOpenSettings)
+                        if (top.isNotEmpty()) Strip(activity, settings, top, Modifier.fillMaxWidth().height(stripHeight))
+                        CameraArea(cams, focusedId, { focusedId = it }, settings, true, onOpenSettings, Modifier.weight(1f).fillMaxWidth())
+                        if (bottom.isNotEmpty()) Strip(activity, settings, bottom, Modifier.fillMaxWidth().height(stripHeight))
+                        if (clockBottom) ClockBar(settings, updateReady, setupIncomplete, onOpenSettings)
+                    }
+                    if (side.isNotEmpty() && settings.panelSide == PanelSide.RIGHT) {
+                        SidePanel(activity, settings, side, Modifier.width(panelWidth).fillMaxHeight())
+                    }
                 }
-                CameraArea(cams, focusedId, { focusedId = it }, settings, true, onOpenSettings, Modifier.weight(1f).fillMaxHeight())
-                if (settings.panelSide == PanelSide.RIGHT) {
-                    SidePanel(activity, settings, setupIncomplete, onOpenSettings, Modifier.width(panelWidth).fillMaxHeight())
+            } else {
+                Column(Modifier.fillMaxSize().padding(10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (clockTop) ClockBar(settings, updateReady, setupIncomplete, onOpenSettings)
+                    if (top.isNotEmpty()) Strip(activity, settings, top, Modifier.fillMaxWidth().height(stripHeight))
+                    CameraArea(
+                        cams, focusedId, { focusedId = it }, settings, false, onOpenSettings,
+                        if (side.isEmpty()) Modifier.fillMaxWidth().weight(1f) else Modifier.fillMaxWidth().height(portraitCameraHeight)
+                    )
+                    if (bottom.isNotEmpty()) Strip(activity, settings, bottom, Modifier.fillMaxWidth().height(stripHeight))
+                    if (clockBottom) ClockBar(settings, updateReady, setupIncomplete, onOpenSettings)
+                    if (side.isNotEmpty()) SidePanel(activity, settings, side, Modifier.fillMaxWidth().weight(1f))
                 }
             }
-        } else {
-            Column(Modifier.fillMaxSize().padding(10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                CameraArea(
-                    cams, focusedId, { focusedId = it }, settings, false, onOpenSettings,
-                    Modifier.fillMaxWidth().height(portraitCameraHeight)
-                )
-                SidePanel(activity, settings, setupIncomplete, onOpenSettings, Modifier.fillMaxWidth().weight(1f))
+            if (settings.clockPlacement == ClockPlacement.OFF) {
+                GearButton(setupIncomplete, onOpenSettings, Modifier.align(Alignment.TopEnd).padding(4.dp).alpha(0.45f))
             }
         }
     }
@@ -287,7 +326,7 @@ private fun StatusOverlay(name: String, status: StreamStatus, modifier: Modifier
             if (status.state == StreamState.CONNECTING || status.state == StreamState.RECONNECTING) {
                 CircularProgressIndicator(color = Palette.Accent, strokeWidth = 3.dp, modifier = Modifier.size(42.dp))
             } else {
-                Text("📷", fontSize = 40.sp)
+                Text("\uD83D\uDCF7", fontSize = 40.sp)
             }
             Text(
                 when (status.state) {
@@ -321,10 +360,10 @@ private fun EmptyCameraCard(onOpenSettings: () -> Unit, modifier: Modifier) {
         contentAlignment = Alignment.Center
     ) {
         Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            Text("📹", fontSize = 56.sp)
+            Text("\uD83D\uDCF9", fontSize = 56.sp)
             Text("No camera yet", color = Palette.Text, fontSize = 24.sp, fontWeight = FontWeight.SemiBold)
             Text(
-                "Add your RTSP stream (for example rtsp://10.0.0.1:7447/…) in Settings.",
+                "Add your RTSP stream (for example rtsp://10.0.0.1:7447/\u2026) in Settings.",
                 color = Palette.TextDim, fontSize = 15.sp, textAlign = TextAlign.Center,
                 modifier = Modifier.padding(horizontal = 40.dp)
             )
