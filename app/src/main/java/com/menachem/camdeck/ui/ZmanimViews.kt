@@ -5,7 +5,6 @@ package com.menachem.camdeck.ui
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -33,11 +32,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.Placeable
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -51,10 +55,12 @@ import com.menachem.camdeck.data.ZSpot
 import com.menachem.camdeck.info.DailyZmanim
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.time.Duration
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import kotlin.math.roundToInt
 
 private data class ZRow(val label: String, val time: LocalDateTime)
 
@@ -96,69 +102,145 @@ private fun staleNote(day: DailyZmanim.Day?, error: String): String {
 }
 
 /**
- * Row of zmanim directly under the camera. Times already passed are dimmed, the next one is
- * highlighted. Hebrew names are laid out right-to-left.
+ * Lays children out in lines. Each line's free space is shared evenly between the items, so a
+ * short list spreads across the width instead of leaving an empty box. Items that don't fit go to
+ * another line instead of being scrolled out of sight. With [fill] = false the row is only as wide
+ * as its widest line (used for the overlay on the video).
  */
 @Composable
-fun ZmanimUnderFeed(s: AppSettings, modifier: Modifier = Modifier, overlay: Boolean = false) {
-    if (s.zFields.none { it.spot == ZSpot.UNDER_FEED }) return
+fun SpreadRow(modifier: Modifier = Modifier, fill: Boolean = true, minGap: Dp = 6.dp, lineGap: Dp = 2.dp, content: @Composable () -> Unit) {
+    Layout(content = content, modifier = modifier) { measurables, constraints ->
+        val gap = minGap.roundToPx()
+        val lg = lineGap.roundToPx()
+        val maxW = if (constraints.hasBoundedWidth) constraints.maxWidth else Constraints.Infinity
+        val ps = measurables.map { it.measure(Constraints(maxWidth = maxW)) }
+        val lines = mutableListOf<MutableList<Placeable>>()
+        var cur = mutableListOf<Placeable>()
+        var w = 0
+        for (pl in ps) {
+            val add = if (cur.isEmpty()) pl.width else w + gap + pl.width
+            if (cur.isNotEmpty() && add > maxW) {
+                lines += cur
+                cur = mutableListOf(pl)
+                w = pl.width
+            } else {
+                cur += pl
+                w = add
+            }
+        }
+        if (cur.isNotEmpty()) lines += cur
+        val widest = lines.maxOfOrNull { l -> l.sumOf { it.width } + gap * (l.size - 1) } ?: 0
+        val width = (if (fill && constraints.hasBoundedWidth) constraints.maxWidth else minOf(widest, maxW))
+            .coerceAtLeast(constraints.minWidth)
+        val heights = lines.map { l -> l.maxOf { it.height } }
+        val height = (heights.sum() + lg * (lines.size - 1).coerceAtLeast(0))
+            .coerceIn(constraints.minHeight, constraints.maxHeight)
+        layout(width, height) {
+            var y = 0
+            lines.forEachIndexed { li, l ->
+                val total = l.sumOf { it.width }
+                val space = if (fill) ((width - total).toFloat() / (l.size + 1)).coerceAtLeast(0f)
+                else ((width - total - gap * (l.size - 1)).toFloat() / 2f).coerceAtLeast(0f)
+                var x = space
+                for (pl in l) {
+                    pl.placeRelative(x.roundToInt(), y + (heights[li] - pl.height) / 2)
+                    x += pl.width + if (fill) space else gap.toFloat()
+                }
+                y += heights[li] + lg
+            }
+        }
+    }
+}
+
+private fun countdown(now: LocalDateTime, t: LocalDateTime): String {
+    val m = Duration.between(now, t).toMinutes()
+    return when {
+        m < 0 || m >= 180 -> ""
+        m >= 60 -> "${m / 60}h ${m % 60}m"
+        else -> "${m}m"
+    }
+}
+
+/** One zman. Two-line (label over time) for the clock bar, one line for under the video. */
+@Composable
+private fun ZChip(r: ZRow, isNext: Boolean, past: Boolean, use24h: Boolean, now: LocalDateTime, twoLine: Boolean, size: Int, onVideo: Boolean) {
+    val dim = if (onVideo) Color(0xCCFFFFFF) else Palette.TextDim
+    val main = if (onVideo) Color.White else Palette.Text
+    val timeColor = when { isNext -> Palette.Accent; past -> dim.copy(alpha = 0.6f); else -> main }
+    val labelColor = when { isNext -> Palette.Accent; past -> dim.copy(alpha = 0.55f); else -> dim }
+    val bg = if (isNext) Palette.Accent.copy(alpha = if (onVideo) 0.30f else 0.18f) else Color.Transparent
+    val cd = if (isNext) countdown(now, r.time) else ""
+    val weight = if (isNext) FontWeight.Bold else FontWeight.SemiBold
+    if (twoLine) {
+        Column(
+            Modifier.clip(RoundedCornerShape(8.dp)).background(bg).padding(horizontal = 7.dp, vertical = 1.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Text(r.label, fontSize = (size - 4).sp, lineHeight = (size - 2).sp, color = labelColor, maxLines = 1)
+            Row(verticalAlignment = Alignment.Bottom) {
+                Text(fmt(r.time, use24h), fontSize = size.sp, lineHeight = (size + 2).sp, fontWeight = weight, color = timeColor)
+                if (!use24h) Text(ampm(r.time).lowercase(), fontSize = (size - 6).coerceAtLeast(8).sp, color = labelColor, modifier = Modifier.padding(start = 1.dp, bottom = 2.dp))
+                if (cd.isNotBlank()) Text(" \u00B7 $cd", fontSize = (size - 5).coerceAtLeast(8).sp, color = Palette.Accent, modifier = Modifier.padding(bottom = 2.dp))
+            }
+        }
+    } else {
+        Row(
+            Modifier.clip(RoundedCornerShape(8.dp)).background(bg).padding(horizontal = 6.dp, vertical = 1.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(r.label + " ", fontSize = (size - 3).sp, color = labelColor, maxLines = 1)
+            Text(fmt(r.time, use24h), fontSize = size.sp, fontWeight = weight, color = timeColor)
+            if (!use24h) Text(ampm(r.time).lowercase(), fontSize = (size - 6).coerceAtLeast(8).sp, color = labelColor)
+            if (cd.isNotBlank()) Text(" ($cd)", fontSize = (size - 4).coerceAtLeast(8).sp, color = Palette.Accent)
+        }
+    }
+}
+
+@Composable
+private fun ZLine(s: AppSettings, spot: ZSpot, modifier: Modifier, twoLine: Boolean, size: Int, onVideo: Boolean, fill: Boolean) {
     val st by DailyZmanim.state.collectAsState()
     val now = rememberNowMinute()
-    val rows = zRows(s, st.day, ZSpot.UNDER_FEED)
+    val rows = zRows(s, st.day, spot)
     val next = rows.filter { it.time.isAfter(now) }.minByOrNull { it.time }
-    val size = s.zFeedTextSp.coerceIn(11, 26)
     val note = staleNote(st.day, st.error)
     val dir = if (s.zNames == ZNames.HEBREW) LayoutDirection.Rtl else LayoutDirection.Ltr
     CompositionLocalProvider(LocalLayoutDirection provides dir) {
-        Row(
-            modifier
-                .clip(RoundedCornerShape(14.dp))
-                .background(if (overlay) androidx.compose.ui.graphics.Color(0xB3000000) else Palette.Card)
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 8.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            if (rows.isEmpty()) {
-                Text(
-                    when {
-                        note.isNotBlank() -> note
-                        st.loading -> "Loading zmanim\u2026"
-                        else -> "Zmanim: set a ZIP in Settings \u2192 Zmanim"
-                    },
-                    color = if (note.isNotBlank()) Palette.Warn else Palette.TextDim, fontSize = (size - 2).sp,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                )
-            }
-            if (note.isNotBlank() && rows.isNotEmpty()) {
-                Text(note, color = Palette.Warn, fontSize = (size - 3).sp, modifier = Modifier.padding(horizontal = 6.dp))
-            }
-            rows.forEach { r ->
-                val isNext = r === next
-                val past = s.zDimPast && !r.time.isAfter(now) && r.time.toLocalDate() == now.toLocalDate()
-                Column(
-                    Modifier
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(if (isNext) Palette.Accent.copy(alpha = 0.22f) else androidx.compose.ui.graphics.Color.Transparent)
-                        .padding(horizontal = 10.dp, vertical = 3.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    Text(
-                        r.label, fontSize = (size - 3).sp, maxLines = 1,
-                        color = when { isNext -> Palette.Accent; past -> Palette.TextDim.copy(alpha = 0.6f); else -> Palette.TextDim }
-                    )
-                    Row(verticalAlignment = Alignment.Bottom) {
-                        Text(
-                            fmt(r.time, s.use24h), fontSize = size.sp,
-                            fontWeight = if (isNext) FontWeight.Bold else FontWeight.Medium,
-                            color = when { isNext -> Palette.Accent; past -> Palette.TextDim; else -> Palette.Text }
-                        )
-                        if (!s.use24h) Text(" " + ampm(r.time), fontSize = (size - 6).coerceAtLeast(8).sp, color = Palette.TextDim)
-                    }
+        if (rows.isEmpty()) {
+            Text(
+                when {
+                    note.isNotBlank() -> note
+                    st.loading -> "Loading zmanim\u2026"
+                    else -> "Zmanim: Settings \u2192 Zmanim"
+                },
+                color = if (note.isNotBlank()) Palette.Warn else if (onVideo) Color(0xCCFFFFFF) else Palette.TextDim,
+                fontSize = (size - 3).sp, maxLines = 1, modifier = modifier
+            )
+        } else {
+            SpreadRow(modifier, fill = fill) {
+                if (note.isNotBlank()) Text(note, color = Palette.Warn, fontSize = (size - 4).coerceAtLeast(9).sp, maxLines = 1)
+                rows.forEach { r ->
+                    val past = s.zDimPast && !r.time.isAfter(now) && r.time.toLocalDate() == now.toLocalDate()
+                    ZChip(r, r === next, past, s.use24h, now, twoLine, size, onVideo)
                 }
             }
         }
     }
+}
+
+/**
+ * Zmanim set to "Under the camera". With [overlay] they sit on a translucent strip over the bottom
+ * of the video and take no screen space; otherwise they form one slim line under it.
+ */
+@Composable
+fun ZmanimUnderFeed(s: AppSettings, modifier: Modifier = Modifier, overlay: Boolean = false) {
+    if (s.zFields.none { it.spot == ZSpot.UNDER_FEED }) return
+    val size = s.zFeedTextSp.coerceIn(11, 26)
+    val mod = if (overlay) {
+        modifier.clip(RoundedCornerShape(12.dp)).background(Color(0xA6000000)).padding(horizontal = 6.dp, vertical = 3.dp)
+    } else {
+        modifier.padding(horizontal = 2.dp)
+    }
+    ZLine(s, ZSpot.UNDER_FEED, mod, twoLine = false, size = size, onVideo = overlay, fill = !overlay)
 }
 
 /** Optional card version (side panel / above / below). */
@@ -176,56 +258,37 @@ fun ZmanimCard(s: AppSettings, modifier: Modifier = Modifier) {
                 .clip(RoundedCornerShape(20.dp))
                 .background(Palette.Card)
                 .border(1.dp, Palette.Stroke, RoundedCornerShape(20.dp))
-                .padding(horizontal = 14.dp, vertical = 10.dp)
+                .padding(horizontal = 12.dp, vertical = 8.dp)
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(if (s.zNames == ZNames.HEBREW) "\u05D6\u05DE\u05E0\u05D9\u05DD" else "Zmanim", color = Palette.Text, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-                st.day?.place?.takeIf { it.isNotBlank() }?.let {
-                    Text(it, color = Palette.TextDim, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-            }
             Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
                 if (rows.isEmpty()) {
                     Text(
                         if (s.zFields.none { it.spot == ZSpot.CARD }) "Choose zmanim for this card in Settings \u2192 Zmanim." else if (st.loading) "Loading\u2026" else "No data yet.",
-                        color = Palette.TextDim, fontSize = 13.sp, modifier = Modifier.padding(top = 4.dp)
+                        color = Palette.TextDim, fontSize = 13.sp
                     )
                 }
                 rows.forEach { r ->
                     val isNext = r === next
                     val past = s.zDimPast && !r.time.isAfter(now) && r.time.toLocalDate() == now.toLocalDate()
                     val c = when { isNext -> Palette.Accent; past -> Palette.TextDim; else -> Palette.Text }
-                    Row(Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
+                    Row(Modifier.fillMaxWidth().padding(vertical = 1.dp), verticalAlignment = Alignment.CenterVertically) {
                         Text(r.label, color = c, fontSize = 14.sp, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text(
-                            full(r.time, s.use24h),
-                            color = c, fontSize = 14.sp, fontWeight = if (isNext) FontWeight.Bold else FontWeight.Medium
-                        )
+                        val cd = if (isNext) countdown(now, r.time) else ""
+                        if (cd.isNotBlank()) Text("$cd  ", color = Palette.Accent, fontSize = 11.sp)
+                        Text(full(r.time, s.use24h), color = c, fontSize = 14.sp, fontWeight = if (isNext) FontWeight.Bold else FontWeight.Medium)
                     }
                 }
             }
-            if (note.isNotBlank()) Text(note, color = Palette.Warn, fontSize = 11.sp, modifier = Modifier.padding(top = 4.dp))
+            if (note.isNotBlank()) Text(note, color = Palette.Warn, fontSize = 11.sp, modifier = Modifier.padding(top = 2.dp))
         }
     }
 }
 
-/** Zmanim placed in the clock bar. Draws nothing when none are. */
+/** Zmanim placed in the clock bar: label over time, spread across the free space. */
 @Composable
 fun ZmanimClockItems(s: AppSettings, modifier: Modifier = Modifier) {
     if (s.zFields.none { it.spot == ZSpot.CLOCK }) return
-    val st by DailyZmanim.state.collectAsState()
-    val rows = zRows(s, st.day, ZSpot.CLOCK)
-    if (rows.isEmpty()) return
-    val stale = st.day?.date != LocalDate.now()
-    Row(modifier, horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
-        rows.forEach { r ->
-            Text(r.label + " ", color = Palette.TextDim, fontSize = 13.sp)
-            Text(
-                full(r.time, s.use24h),
-                color = if (stale) Palette.Warn else Palette.Text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold
-            )
-        }
-    }
+    ZLine(s, ZSpot.CLOCK, modifier, twoLine = true, size = s.zFeedTextSp.coerceIn(12, 22), onVideo = false, fill = true)
 }
 
 // ------------------------------------------------------------------ settings
@@ -278,11 +341,34 @@ fun ZmanimSettings(s: AppSettings) {
     }
     SettingsCard {
         ChoiceRow("Names", ZNames.entries.map { it to it.label }, s.zNames) { v -> Prefs.update { it.copy(zNames = v) } }
-        SliderRow("Text size under the camera", s.zFeedTextSp, 11..26, 1, { "$it" }) { v -> Prefs.update { it.copy(zFeedTextSp = v) } }
-        SwitchRow("Dim times that passed, highlight the next one", null, s.zDimPast) { v -> Prefs.update { it.copy(zDimPast = v) } }
+        Text("Quick layout", color = Palette.Text, fontSize = 16.sp, modifier = Modifier.padding(top = 6.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(vertical = 6.dp)) {
+            Button(onClick = { Prefs.update { st2 -> st2.copy(zFields = st2.zFields.map { it.copy(spot = ZSpot.CLOCK) }) } }) { Text("All next to the time") }
+            Button(onClick = { Prefs.update { st2 -> st2.copy(zFields = st2.zFields.map { it.copy(spot = ZSpot.UNDER_FEED) }) } }) { Text("All under the camera") }
+        }
+        Hint("Next to the time: shown in the clock bar beside the date, label over time, spread across the free space. Make sure the clock is on (Settings \u2192 Display).")
+        SwitchRow(
+            "Draw \"under the camera\" zmanim over the bottom of the video",
+            "Takes no space at all. Off: a slim line below the video instead.",
+            s.zFeedOverlay
+        ) { v -> Prefs.update { it.copy(zFeedOverlay = v) } }
+        SliderRow("Zmanim text size", s.zFeedTextSp, 11..26, 1, { "$it" }) { v -> Prefs.update { it.copy(zFeedTextSp = v) } }
+        SwitchRow("Dim times that passed, highlight the next one with a countdown", null, s.zDimPast) { v -> Prefs.update { it.copy(zDimPast = v) } }
         ChoiceRow("Zmanim card (for times set to \"Zmanim card\")", Placement.entries.map { it to it.label }, s.zPlacement) { v ->
             Prefs.update { it.copy(zPlacement = v) }
         }
+    }
+
+    SectionHeader("Other zmanim on screen", "Turn these off if the zmanim above already cover what you need.")
+    SettingsCard {
+        ChoiceRow("Shabbos & Yom Tov card (Hebcal candle lighting / havdalah)", Placement.entries.map { it to it.label }, s.zmanimPlacement) { v ->
+            Prefs.update { it.copy(zmanimPlacement = v) }
+        }
+        SwitchRow(
+            "Candle lighting & havdalah in the calendar's list",
+            "The list of upcoming days under the month calendar.",
+            s.monthListCandles
+        ) { v -> Prefs.update { it.copy(monthListCandles = v) } }
     }
 
     SectionHeader("Which zmanim, and where", "Use the arrows to change the order.")
@@ -327,7 +413,7 @@ fun ZmanimSettings(s: AppSettings) {
                         val sel = (f?.spot ?: ZSpot.OFF) == spot
                         Text(
                             spot.label,
-                            color = if (sel) androidx.compose.ui.graphics.Color(0xFF00131F) else Palette.Text, fontSize = 13.sp,
+                            color = if (sel) Color(0xFF00131F) else Palette.Text, fontSize = 13.sp,
                             modifier = Modifier
                                 .clip(RoundedCornerShape(50))
                                 .background(if (sel) Palette.Accent else Palette.CardHi)
