@@ -82,14 +82,14 @@ import kotlinx.coroutines.launch
 import org.json.JSONObject
 
 private enum class Section(val title: String, val icon: String) {
-    CAMERAS("Cameras", "📹"),
-    DISPLAY("Display", "🖥️"),
-    INFO("Weather & calendar", "⛅"),
-    WIDGETS("Widgets", "🧩"),
-    KIOSK("Always on", "🔒"),
-    DIAGNOSTICS("Diagnostics", "🩺"),
-    BACKUP("Backup", "💾"),
-    ABOUT("About", "ℹ️"),
+    CAMERAS("Cameras", "\uD83D\uDCF9"),
+    DISPLAY("Display", "\uD83D\uDDA5\uFE0F"),
+    INFO("Weather & calendar", "\u26C5"),
+    WIDGETS("Widgets", "\uD83E\uDDE9"),
+    KIOSK("Always on", "\uD83D\uDD12"),
+    DIAGNOSTICS("Diagnostics", "\uD83E\uDE7A"),
+    BACKUP("Backup", "\uD83D\uDCBE"),
+    ABOUT("About", "\u2139\uFE0F"),
 }
 
 @Composable
@@ -163,7 +163,7 @@ private fun CamerasSection(s: AppSettings) {
     var editing by remember { mutableStateOf<CameraConfig?>(null) }
     SectionHeader("Cameras", "One stream today; add more any time and they tile automatically. Tap a tile on the display to enlarge it.")
     if (s.cameras.isEmpty()) {
-        SettingsCard { Hint("No cameras yet. Add your UniFi Protect RTSP link, e.g. rtsp://10.0.0.1:7447/<stream id>.") }
+        SettingsCard { Hint("No cameras yet. Paste your UniFi Protect link. Both rtsp://10.0.0.1:7447/<id> and rtsps://10.0.0.1:7441/<id>?enableSrtp work; rtsps links are played as rtsp automatically.") }
     }
     s.cameras.forEachIndexed { index, cam ->
         SettingsCard {
@@ -171,11 +171,15 @@ private fun CamerasSection(s: AppSettings) {
                 Column(Modifier.weight(1f)) {
                     Text(cam.name + if (!cam.enabled) "  (hidden)" else "", color = Palette.Text, fontSize = 17.sp, fontWeight = FontWeight.Medium)
                     Text(NetUtil.redact(cam.url), color = Palette.TextDim, fontSize = 13.sp)
-                    Text(
-                        "${if (cam.engine == PlayerEngine.VLC) "VLC" else "ExoPlayer"} · ${if (cam.tcp) "TCP" else "UDP"} · ${cam.latencyMs} ms buffer" +
-                            if (cam.subUrl.isNotBlank()) " · grid sub-stream" else "",
-                        color = Palette.TextDim, fontSize = 12.sp
-                    )
+                    val details = buildString {
+                        append(if (cam.engine == PlayerEngine.VLC) "VLC" else "ExoPlayer")
+                        append(" \u00B7 ")
+                        append(if (cam.tcp) "TCP" else "UDP")
+                        append(" \u00B7 ${cam.latencyMs} ms buffer")
+                        if (cam.subUrl.isNotBlank()) append(" \u00B7 grid sub-stream")
+                        if (cam.autoRtsp && NetUtil.isRtsps(cam.url)) append(" \u00B7 plays as rtsp://")
+                    }
+                    Text(details, color = Palette.TextDim, fontSize = 12.sp)
                 }
                 IconButton(onClick = { moveCamera(index, -1) }, enabled = index > 0) {
                     Icon(Icons.Filled.KeyboardArrowUp, "Move up", tint = Palette.TextDim)
@@ -197,7 +201,7 @@ private fun CamerasSection(s: AppSettings) {
         SliderRow("Restart a frozen stream after", s.stallTimeoutSec, 5..120, 5, { "$it s" }) { v ->
             Prefs.update { it.copy(stallTimeoutSec = v) }
         }
-        Hint("Like your Pi script: if no new video data arrives for this long, the stream is reopened. Retries back off 2 → 4 → 8 → 16 → 30 s, and pause while Wi-Fi is down.")
+        Hint("Like your Pi script: if no new video data arrives for this long, the stream is reopened. Retries back off 2 \u2192 4 \u2192 8 \u2192 16 \u2192 30 s, and pause while Wi-Fi is down.")
         ThinDivider()
         SliderRow("Preventive refresh every", s.periodicRestartHours, 0..24, 1, { if (it == 0) "Off" else "$it h" }) { v ->
             Prefs.update { it.copy(periodicRestartHours = v) }
@@ -239,6 +243,26 @@ private fun moveCamera(index: Int, delta: Int) {
     }
 }
 
+/** Shows what an rtsps:// link will be played as, with a button to rewrite the field permanently. */
+@Composable
+private fun RtspsHelper(url: String, autoConvert: Boolean, onConvert: (String) -> Unit) {
+    val converted = NetUtil.rtspsToRtsp(url) ?: return
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(Palette.CardHi)
+            .padding(horizontal = 12.dp, vertical = 8.dp)
+    ) {
+        Text(
+            if (autoConvert) "Encrypted rtsps link. It will be played as:" else "Encrypted rtsps link. Auto-convert is off, so it will be tried as-is. Plain link:",
+            color = Palette.TextDim, fontSize = 13.sp
+        )
+        Text(NetUtil.redact(converted), color = Palette.Accent, fontSize = 14.sp, fontFamily = FontFamily.Monospace)
+        TextButton(onClick = { onConvert(converted) }) { Text("Replace the link with the rtsp:// version") }
+    }
+}
+
 @Composable
 private fun CameraEditDialog(
     initial: CameraConfig,
@@ -258,17 +282,21 @@ private fun CameraEditDialog(
                 OutlinedTextField(c.name, { v -> c = c.copy(name = v) }, label = { Text("Name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 OutlinedTextField(
                     c.url, { v -> c = c.copy(url = v.trim()) },
-                    label = { Text("Stream URL (rtsp://…)") }, singleLine = true, modifier = Modifier.fillMaxWidth(),
+                    label = { Text("Stream URL (rtsp:// or rtsps://)") }, singleLine = true, modifier = Modifier.fillMaxWidth(),
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri)
                 )
-                NetUtil.unifiRtspsToRtsp(c.url)?.let { converted ->
-                    TextButton(onClick = { c = c.copy(url = converted) }) { Text("Convert UniFi rtsps:7441 link to rtsp:7447") }
-                }
+                RtspsHelper(c.url, c.autoRtsp) { converted -> c = c.copy(url = converted) }
+                SwitchRow(
+                    "Auto-convert rtsps:// to rtsp://",
+                    "Plays UniFi rtsps:7441 links as rtsp:7447 and drops ?enableSrtp. Turn off only to try RTSPS directly.",
+                    c.autoRtsp
+                ) { v -> c = c.copy(autoRtsp = v) }
                 OutlinedTextField(
                     c.subUrl, { v -> c = c.copy(subUrl = v.trim()) },
                     label = { Text("Optional low-res URL for the grid") }, singleLine = true, modifier = Modifier.fillMaxWidth(),
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri)
                 )
+                RtspsHelper(c.subUrl, c.autoRtsp) { converted -> c = c.copy(subUrl = converted) }
                 Hint("With several cameras, tiles use the low-res stream (UniFi \"Medium/Low\" quality) and switch to the main stream when you tap one.")
                 ChoiceRow("Player engine", PlayerEngine.entries.map { it to it.label }, c.engine) { v -> c = c.copy(engine = v) }
                 SwitchRow("RTSP over TCP", "Same as cvlc --rtsp-tcp. Most reliable on Wi-Fi.", c.tcp) { v -> c = c.copy(tcp = v) }
@@ -278,12 +306,13 @@ private fun CameraEditDialog(
                 SwitchRow("Show on display", null, c.enabled) { v -> c = c.copy(enabled = v) }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     OutlinedButton(onClick = {
-                        testResult = "Testing…"
+                        testResult = "Testing\u2026"
                         scope.launch {
-                            val ep = NetUtil.endpoint(c.url)
+                            // Test the address that will actually be played.
+                            val ep = NetUtil.endpoint(NetUtil.effectiveUrl(c.url, c.autoRtsp))
                             testResult = if (ep == null) "That URL can't be parsed." else {
                                 val err = NetUtil.tcpProbe(ep, 3000)
-                                if (err == null) "✅ ${ep.host}:${ep.port} is reachable." else "❌ ${ep.host}:${ep.port}: $err"
+                                if (err == null) "\u2705 ${ep.host}:${ep.port} is reachable." else "\u274C ${ep.host}:${ep.port}: $err"
                             }
                         }
                     }) { Text("Test connection") }
@@ -368,7 +397,7 @@ private fun InfoSection(activity: MainActivity, s: AppSettings) {
     SectionHeader("Weather", "Open-Meteo: free, no account, no ads, no tracking.")
     SettingsCard {
         SwitchRow("Show weather", null, s.showWeather) { v -> Prefs.update { it.copy(showWeather = v) } }
-        ChoiceRow("Units", listOf(true to "°F, mph", false to "°C, km/h"), s.fahrenheit) { v -> Prefs.update { it.copy(fahrenheit = v) } }
+        ChoiceRow("Units", listOf(true to "\u00B0F, mph", false to "\u00B0C, km/h"), s.fahrenheit) { v -> Prefs.update { it.copy(fahrenheit = v) } }
         Text(
             if (s.weatherPlace.isBlank()) "Location: not set" else "Location: ${s.weatherPlace}",
             color = Palette.Text, fontSize = 15.sp, modifier = Modifier.padding(vertical = 6.dp)
@@ -384,7 +413,7 @@ private fun InfoSection(activity: MainActivity, s: AppSettings) {
                     }
                     searching = false
                 }
-            }, enabled = query.isNotBlank() && !searching) { Text(if (searching) "…" else "Search") }
+            }, enabled = query.isNotBlank() && !searching) { Text(if (searching) "\u2026" else "Search") }
         }
         results.forEach { p ->
             Text(
@@ -405,7 +434,7 @@ private fun InfoSection(activity: MainActivity, s: AppSettings) {
         }
     }
 
-    SectionHeader("Calendar", "Read-only. Shows events from calendars synced to this tablet (Samsung, Google…).")
+    SectionHeader("Calendar", "Read-only. Shows events from calendars synced to this tablet (Samsung, Google\u2026).")
     SettingsCard {
         if (!hasCal) {
             CheckRow("Calendar access", "Needed to read upcoming events", false, "Allow") {
@@ -444,7 +473,7 @@ private fun InfoSection(activity: MainActivity, s: AppSettings) {
 @Composable
 private fun WidgetsSection(activity: MainActivity, s: AppSettings) {
     var picking by remember { mutableStateOf(false) }
-    SectionHeader("Widgets", "Any Android home-screen widget (Samsung Calendar month view, Google weather, world clocks…) can live in the info panel.")
+    SectionHeader("Widgets", "Any Android home-screen widget (Samsung Calendar month view, Google weather, world clocks\u2026) can live in the info panel.")
     SettingsCard {
         SwitchRow("Show widgets in the panel", null, s.showWidgets) { v -> Prefs.update { it.copy(showWidgets = v) } }
     }
@@ -537,7 +566,7 @@ private fun KioskSection(activity: MainActivity, s: AppSettings) {
         if (KioskHelper.isSamsung()) {
             CheckRow(
                 "Samsung: Never sleeping apps",
-                "One UI keeps its own sleep lists. Add CamDeck under Battery → Background usage limits → Never sleeping apps. This can't be checked automatically.",
+                "One UI keeps its own sleep lists. Add CamDeck under Battery \u2192 Background usage limits \u2192 Never sleeping apps. This can't be checked automatically.",
                 null, "Open"
             ) {
                 KioskHelper.openExternal(activity, KioskHelper.samsungNeverSleepIntent(), Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
@@ -578,7 +607,7 @@ private fun KioskSection(activity: MainActivity, s: AppSettings) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             OutlinedButton(onClick = {
                 try { activity.startLockTask() } catch (e: Exception) {
-                    Toast.makeText(activity, "Turn on Settings → Security → Pin app first", Toast.LENGTH_LONG).show()
+                    Toast.makeText(activity, "Turn on Settings \u2192 Security \u2192 Pin app first", Toast.LENGTH_LONG).show()
                 }
             }) { Text("Pin display now") }
             OutlinedButton(onClick = {
@@ -594,7 +623,7 @@ private fun KioskSection(activity: MainActivity, s: AppSettings) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             OutlinedTextField(
                 pinDraft, { v -> pinDraft = v.filter { it.isDigit() }.take(8) },
-                label = { Text("New PIN (4–8 digits)") }, singleLine = true,
+                label = { Text("New PIN (4\u20138 digits)") }, singleLine = true,
                 visualTransformation = PasswordVisualTransformation(),
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
                 modifier = Modifier.weight(1f)
@@ -619,7 +648,7 @@ private fun KioskSection(activity: MainActivity, s: AppSettings) {
         ) {}
         SwitchRow("Re-pin automatically (device owner only)", null, s.autoLockTask) { v -> Prefs.update { it.copy(autoLockTask = v) } }
         if (!owner) {
-            Hint("1) Remove all accounts (Samsung and Google) from the tablet: Settings → Accounts and backup → Manage accounts.\n2) Enable USB debugging and run:\n   adb shell dpm set-device-owner com.menachem.camdeck/.kiosk.AdminReceiver\n3) Add the accounts back afterwards if you want.")
+            Hint("1) Remove all accounts (Samsung and Google) from the tablet: Settings \u2192 Accounts and backup \u2192 Manage accounts.\n2) Enable USB debugging and run:\n   adb shell dpm set-device-owner com.menachem.camdeck/.kiosk.AdminReceiver\n3) Add the accounts back afterwards if you want.")
         } else {
             OutlinedButton(onClick = { showRemoveOwner = true }) { Text("Remove device owner") }
         }
