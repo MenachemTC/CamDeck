@@ -57,7 +57,7 @@ object WeatherRepository {
         val lat = s.weatherLat ?: return
         val lon = s.weatherLon ?: return
         val unit = if (s.fahrenheit) "&temperature_unit=fahrenheit&wind_speed_unit=mph" else "&wind_speed_unit=kmh"
-        val url = "https://<scrubbed-url-domain>/v1/forecast" +
+        val url = "https://api.open-meteo.com/v1/forecast" +
             "?latitude=${fmt(lat)}&longitude=${fmt(lon)}" +
             "&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m,is_day" +
             "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,sunrise,sunset" +
@@ -76,7 +76,7 @@ object WeatherRepository {
 
     suspend fun search(query: String): List<Place> {
         val q = URLEncoder.encode(query.trim(), "UTF-8")
-        val body = NetUtil.httpGet("https://<scrubbed-url-domain>/v1/search?name=$q&count=8&language=en&format=json")
+        val body = NetUtil.httpGet("https://geocoding-api.open-meteo.com/v1/search?name=$q&count=8&language=en&format=json")
         val arr = JSONObject(body).optJSONArray("results") ?: return emptyList()
         val out = mutableListOf<Place>()
         for (i in 0 until arr.length()) {

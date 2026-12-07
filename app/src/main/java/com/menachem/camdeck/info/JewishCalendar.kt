@@ -48,7 +48,7 @@ object ZmanimRepository {
         val lat = s.weatherLat ?: return
         val lon = s.weatherLon ?: return
         val tz = TimeZone.getDefault().id
-        val url = "https://<scrubbed-url-domain>/shabbat?cfg=json" +
+        val url = "https://www.hebcal.com/shabbat?cfg=json" +
             "&latitude=${String.format(Locale.US, "%.4f", lat)}" +
             "&longitude=${String.format(Locale.US, "%.4f", lon)}" +
             "&tzid=$tz&b=${s.candleMinutes}&M=on"
