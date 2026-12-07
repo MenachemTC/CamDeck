@@ -11,6 +11,7 @@ import android.widget.TextView
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -340,7 +341,7 @@ fun MiniClockOverlay(s: AppSettings, modifier: Modifier) {
 
 // ------------------------------------------------------------------ weather (compact, dense)
 
-private fun weatherGradient(code: Int, isDay: Boolean): Brush {
+internal fun weatherGradient(code: Int, isDay: Boolean): Brush {
     val colors = when {
         !isDay -> listOf(Color(0xFF16243F), Color(0xFF2C4170))
         code in 95..99 -> listOf(Color(0xFF353A52), Color(0xFF575C78))
@@ -352,22 +353,23 @@ private fun weatherGradient(code: Int, isDay: Boolean): Brush {
     return Brush.verticalGradient(colors)
 }
 
-private val OnSky = Color.White
-private val OnSkyDim = Color(0xD9FFFFFF)
-private val RainBlue = Color(0xFFBFE3FF)
+internal val OnSky = Color.White
+internal val OnSkyDim = Color(0xD9FFFFFF)
+internal val RainBlue = Color(0xFFBFE3FF)
 
 /**
  * Weather card that packs as much as fits:
- *  - always: icon, temperature, condition, high/low, feels-like, rain chance, sunset
- *  - from ~110 dp tall: the next hours
- *  - from ~190 dp tall: the next days in one row
- * It measures its own space, so it works at any size in the side panel or above/below the camera.
+ *  - always: icon, temperature, condition, high/low, feels-like, rain chance (next 12 h), sunset
+ *  - from ~110 dp tall: the hours (swipe sideways for 48 h)
+ *  - from ~190 dp tall: the days (swipe sideways for 10 days)
+ * Tap it for the full forecast.
  */
 @Composable
 fun WeatherCard(s: AppSettings, modifier: Modifier) {
     val weather by WeatherRepository.state.collectAsState()
     val error by WeatherRepository.error.collectAsState()
     val now = rememberNow()
+    var detail by remember { mutableStateOf(false) }
     val w = weather
     if (w == null) {
         PanelCard(modifier, padding = 12.dp) {
@@ -388,23 +390,22 @@ fun WeatherCard(s: AppSettings, modifier: Modifier) {
         modifier
             .clip(shape)
             .background(weatherGradient(w.code, w.isDay), shape)
+            .clickable { detail = true }
     ) {
         val bounded = constraints.hasBoundedHeight
         val showHours = !bounded || maxHeight >= 110.dp
         val showDays = !bounded || maxHeight >= 190.dp
-        val hourCount = (maxWidth.value / 46f).toInt().coerceIn(4, 12)
-        val dayCount = (maxWidth.value / 52f).toInt().coerceIn(3, 7)
         Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)) {
             WeatherHeader(s, w)
             if (showHours) {
                 Spacer(Modifier.height(6.dp))
-                HourlyRow(s, w, hourCount)
+                HourlyRow(s, w)
             }
             if (showDays) {
                 Spacer(Modifier.height(6.dp))
                 Box(Modifier.fillMaxWidth().height(1.dp).background(Color(0x33FFFFFF)))
                 Spacer(Modifier.height(4.dp))
-                DailyRow(w, dayCount)
+                DailyRow(w)
                 val ageMin = ((now - w.fetchedAt) / 60_000).toInt()
                 if (ageMin > 60) {
                     Text("Updated $ageMin min ago", color = Palette.Warn, fontSize = 10.sp)
@@ -412,12 +413,18 @@ fun WeatherCard(s: AppSettings, modifier: Modifier) {
             }
         }
     }
+    if (detail) WeatherDetailDialog(s, w) { detail = false }
 }
+
+internal fun hm(t: LocalDateTime, use24h: Boolean): String =
+    t.format(DateTimeFormatter.ofPattern(if (use24h) "HH:mm" else "h:mm a", Locale.US)).lowercase()
 
 @Composable
 private fun WeatherHeader(s: AppSettings, w: Weather) {
     val (icon, desc) = WeatherRepository.describe(w.code, w.isDay)
     val today = w.days.firstOrNull()
+    val rainPct = WeatherRepository.rainChanceAhead(w)
+    val rainAmt = WeatherRepository.rainAmountAhead(w)
     Row(verticalAlignment = Alignment.CenterVertically) {
         Text(icon, fontSize = 30.sp)
         Spacer(Modifier.width(6.dp))
@@ -429,13 +436,12 @@ private fun WeatherHeader(s: AppSettings, w: Weather) {
             Text(hl + "Feels ${w.feelsLike.roundToInt()}\u00B0", color = OnSkyDim, fontSize = 12.sp, maxLines = 1)
         }
         Column(horizontalAlignment = Alignment.End) {
-            if (today != null && today.precipPct > 0) Text("\uD83D\uDCA7 ${today.precipPct}%", color = RainBlue, fontSize = 12.sp)
+            if (WeatherRepository.rainWorthShowing(rainPct, rainAmt, w.fahrenheit)) {
+                Text("Rain $rainPct%", color = RainBlue, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+            }
             w.sunset?.let { ss ->
                 if (ss.toLocalDate() == LocalDate.now()) {
-                    Text(
-                        "\uD83C\uDF07 " + ss.format(DateTimeFormatter.ofPattern(if (s.use24h) "HH:mm" else "h:mm", Locale.US)),
-                        color = OnSkyDim, fontSize = 12.sp
-                    )
+                    Text("Sunset ${hm(ss, s.use24h)}", color = OnSkyDim, fontSize = 12.sp)
                 }
             }
         }
@@ -443,30 +449,39 @@ private fun WeatherHeader(s: AppSettings, w: Weather) {
 }
 
 @Composable
-private fun HourlyRow(s: AppSettings, w: Weather, count: Int) {
+private fun HourlyRow(s: AppSettings, w: Weather) {
     val nowHour = LocalDateTime.now().withMinute(0).withSecond(0).withNano(0)
-    val hours = w.hours.filter { !it.time.isBefore(nowHour) }.take(count)
+    val hours = w.hours.filter { !it.time.isBefore(nowHour) }.take(48)
     if (hours.isEmpty()) return
     val fmt = DateTimeFormatter.ofPattern(if (s.use24h) "HH" else "ha", Locale.US)
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
         hours.forEachIndexed { i, h ->
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text(if (i == 0) "Now" else h.time.format(fmt).lowercase(), color = OnSkyDim, fontSize = 10.sp)
+            val newDay = i > 0 && h.time.hour == 0
+            Column(Modifier.width(40.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(
+                    when {
+                        i == 0 -> "Now"
+                        newDay -> h.time.dayOfWeek.getDisplayName(TextStyle.SHORT, Locale.getDefault())
+                        else -> h.time.format(fmt).lowercase()
+                    },
+                    color = if (newDay) OnSky else OnSkyDim, fontSize = 10.sp,
+                    fontWeight = if (newDay) FontWeight.Bold else FontWeight.Normal
+                )
                 Text(WeatherRepository.describe(h.code, h.isDay).first, fontSize = 15.sp)
                 Text("${h.temp.roundToInt()}\u00B0", color = OnSky, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                Text(if (h.precipPct >= 20) "${h.precipPct}%" else " ", color = RainBlue, fontSize = 9.sp)
+                Text(if (h.precipPct >= 30) "${h.precipPct}%" else " ", color = RainBlue, fontSize = 9.sp)
             }
         }
     }
 }
 
 @Composable
-private fun DailyRow(w: Weather, count: Int) {
-    val days = w.days.take(count)
+private fun DailyRow(w: Weather) {
+    val days = w.days
     if (days.isEmpty()) return
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
         days.forEachIndexed { i, d ->
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Column(Modifier.width(48.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 Text(
                     if (i == 0) "Today" else d.date.dayOfWeek.getDisplayName(TextStyle.SHORT, Locale.getDefault()),
                     color = OnSkyDim, fontSize = 10.sp
@@ -476,7 +491,10 @@ private fun DailyRow(w: Weather, count: Int) {
                     Text("${d.max.roundToInt()}\u00B0", color = OnSky, fontSize = 12.sp, fontWeight = FontWeight.Medium)
                     Text(" ${d.min.roundToInt()}\u00B0", color = OnSkyDim, fontSize = 11.sp)
                 }
-                Text(if (d.precipPct >= 20) "${d.precipPct}%" else " ", color = RainBlue, fontSize = 9.sp)
+                Text(
+                    if (WeatherRepository.rainWorthShowing(d.precipPct, d.precipAmount, w.fahrenheit)) "${d.precipPct}%" else " ",
+                    color = RainBlue, fontSize = 9.sp
+                )
             }
         }
     }
@@ -484,9 +502,9 @@ private fun DailyRow(w: Weather, count: Int) {
 
 // ------------------------------------------------------------------ month calendar with Hebrew dates
 
-private data class MonthCell(val date: LocalDate, val hDay: Int, val hMonth: String, val hMonthHe: String)
+internal data class MonthCell(val date: LocalDate, val hDay: Int, val hMonth: String, val hMonthHe: String)
 
-private fun buildCells(ym: YearMonth): List<MonthCell?> {
+internal fun buildCells(ym: YearMonth): List<MonthCell?> {
     val out = ArrayList<MonthCell?>()
     repeat(ym.atDay(1).dayOfWeek.value % 7) { out.add(null) }   // weeks start on Sunday
     for (d in 1..ym.lengthOfMonth()) {
@@ -527,18 +545,13 @@ fun MonthCalendarCard(s: AppSettings, compact: Boolean, modifier: Modifier) {
         if (s.hebrewDateHebrew) HebrewDate.monthRangeHebrew(shown) else HebrewDate.monthRange(shown)
     }
     // When the clock bar already shows today's date, the month title is repeated information:
-    // hide it while showing the current month. Tapping the weekday row brings it back for a minute.
-    var expanded by remember { mutableStateOf(false) }
-    LaunchedEffect(expanded) {
-        if (expanded) {
-            delay(60_000)
-            expanded = false
-        }
-    }
+    // hide it while showing the current month. Tap the card for the big view with month arrows.
+    var detail by remember { mutableStateOf(false) }
     val dateInClock = s.clockPlacement != ClockPlacement.OFF && s.layout == LayoutMode.SIDE_PANEL
-    val slim = s.monthCompactHeader && dateInClock && shown == thisMonth && !expanded
+    val slim = s.monthCompactHeader && dateInClock && shown == thisMonth
 
-    PanelCard(modifier, padding = if (compact) 8.dp else 12.dp) {
+    if (detail) CalendarDetailDialog(s) { detail = false }
+    PanelCard(modifier.clip(RoundedCornerShape(20.dp)).clickable { detail = true }, padding = if (compact) 8.dp else 12.dp) {
         if (!slim) Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text(
@@ -552,7 +565,7 @@ fun MonthCalendarCard(s: AppSettings, compact: Boolean, modifier: Modifier) {
             NavText("\u203A") { shown = shown.plusMonths(1) }
         }
         if (!slim) Spacer(Modifier.height(4.dp))
-        Row(Modifier.fillMaxWidth().clickable { expanded = !expanded }) {
+        Row(Modifier.fillMaxWidth()) {
             val order = listOf(DayOfWeek.SUNDAY, DayOfWeek.MONDAY, DayOfWeek.TUESDAY, DayOfWeek.WEDNESDAY,
                 DayOfWeek.THURSDAY, DayOfWeek.FRIDAY, DayOfWeek.SATURDAY)
             order.forEach { dow ->
@@ -585,7 +598,7 @@ fun MonthCalendarCard(s: AppSettings, compact: Boolean, modifier: Modifier) {
 }
 
 @Composable
-private fun NavText(label: String, onClick: () -> Unit) {
+internal fun NavText(label: String, onClick: () -> Unit) {
     Text(
         label, color = Palette.TextDim, fontSize = if (label.length == 1) 22.sp else 13.sp,
         modifier = Modifier
@@ -655,7 +668,7 @@ private fun DayCell(
 }
 
 @Composable
-private fun Dot(color: Color) {
+internal fun Dot(color: Color) {
     Box(Modifier.size(5.dp).background(color, CircleShape))
 }
 
