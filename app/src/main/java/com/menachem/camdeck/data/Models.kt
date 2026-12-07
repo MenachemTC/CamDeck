@@ -43,12 +43,17 @@ enum class OrientationMode(val label: String) {
     AUTO("Follow rotation")
 }
 
-/** Where one MyZmanim value is shown. */
-enum class MzSpot(val label: String) {
-    CARD("MyZmanim card"),
+/** Where one zman is shown. */
+enum class ZSpot(val label: String) {
+    UNDER_FEED("Under the camera"),
+    CARD("Zmanim card"),
     CLOCK("Clock bar"),
-    BOTH("Card + clock bar")
+    OFF("Not shown")
 }
+
+enum class ZSource(val label: String) { CHABAD("Chabad.org"), HEBCAL("Hebcal") }
+
+enum class ZNames(val label: String) { ENGLISH("English names"), HEBREW("\u05E9\u05DE\u05D5\u05EA \u05D1\u05E2\u05D1\u05E8\u05D9\u05EA (Hebrew)") }
 
 internal inline fun <reified T : Enum<T>> enumOr(name: String?, default: T): T =
     try { if (name.isNullOrBlank()) default else enumValueOf<T>(name) } catch (_: Exception) { default }
@@ -96,24 +101,30 @@ data class CameraConfig(
 
 data class WidgetSlot(val id: Int, val heightDp: Int, val placement: Placement = Placement.SIDE)
 
-/**
- * One value picked from the MyZmanim getDay response.
- * [path] is the dotted JSON path, e.g. "Zman.ShemaGra" or "Time.Parsha".
- */
-data class MzField(
-    val path: String,
-    val label: String,
-    val spot: MzSpot = MzSpot.CARD,
-) {
-    fun toJson(): JSONObject = JSONObject().put("path", path).put("label", label).put("spot", spot.name)
+/** One zman the user chose to show. [key] is a DailyZmanim key; a blank [label] means the automatic name. */
+data class ZField(val key: String, val spot: ZSpot = ZSpot.UNDER_FEED, val label: String = "") {
+    fun toJson(): JSONObject = JSONObject().put("key", key).put("spot", spot.name).put("label", label)
 
     companion object {
-        fun fromJson(o: JSONObject): MzField? {
-            val p = o.optString("path", "")
-            if (p.isBlank()) return null
-            return MzField(p, o.optString("label", "").ifBlank { p.substringAfterLast('.') }, enumOr(o.optString("spot"), MzSpot.CARD))
+        fun fromJson(o: JSONObject): ZField? {
+            val k = o.optString("key", "")
+            if (k.isBlank()) return null
+            return ZField(k, enumOr(o.optString("spot"), ZSpot.UNDER_FEED), o.optString("label", ""))
         }
     }
+}
+
+val DEFAULT_ZFIELDS: List<ZField> = listOf("alos", "netz", "shma", "tefila", "chatzos", "minchaGedola", "plag", "shkiah", "tzeis")
+    .map { ZField(it, ZSpot.UNDER_FEED) }
+
+private fun intMapToJson(m: Map<String, Int>): JSONObject = JSONObject().also { o -> m.forEach { (k, v) -> o.put(k, v) } }
+
+private fun intMapFromJson(o: JSONObject?): Map<String, Int> {
+    if (o == null) return emptyMap()
+    val out = mutableMapOf<String, Int>()
+    val it = o.keys()
+    while (it.hasNext()) { val k = it.next(); out[k] = o.optInt(k) }
+    return out
 }
 
 data class AppSettings(
@@ -156,16 +167,20 @@ data class AppSettings(
     val zmanimPlacement: Placement = Placement.OFF,
     val candleMinutes: Int = 18,
 
-    // MyZmanim (paid API account from myzmanim.com; values chosen by the user)
-    val mzUser: String = "",
-    val mzKey: String = "",
-    val mzLocationId: String = "",
-    val mzLocationName: String = "",
-    val mzPlacement: Placement = Placement.OFF,
-    val mzTitle: String = "Zmanim",
-    val mzFields: List<MzField> = emptyList(),
-    val mzShowSeconds: Boolean = false,
-    val mzDimPast: Boolean = true,
+    // Daily zmanim (Chabad.org or Hebcal, free, no key)
+    val zSource: ZSource = ZSource.CHABAD,
+    val zZip: String = "",
+    val zCityId: String = "",
+    val zNames: ZNames = ZNames.ENGLISH,
+    val zFields: List<ZField> = DEFAULT_ZFIELDS,
+    val zPlacement: Placement = Placement.OFF,     // the optional Zmanim card
+    val zDimPast: Boolean = true,
+    val zFeedTextSp: Int = 15,
+
+    // Card sizes. Keys: weather, month, agenda, shabbos, zmanim. Height 0 = automatic.
+    val cardHeights: Map<String, Int> = emptyMap(),   // dp, side panel
+    val cardWidths: Map<String, Int> = emptyMap(),    // relative width x10, above/below the camera
+    val monthShowList: Boolean = true,                // holiday list under the month grid
 
     val widgets: List<WidgetSlot> = emptyList(),
     val widgetsInteractive: Boolean = false,   // locked: widgets are display-only
@@ -180,8 +195,6 @@ data class AppSettings(
     val updateToken: String = "",
     val autoUpdate: Boolean = false,
 ) {
-    val mzConfigured: Boolean get() = mzUser.isNotBlank() && mzKey.isNotBlank() && mzLocationId.isNotBlank()
-
     fun toJson(): JSONObject {
         val o = JSONObject()
         o.put("cameras", JSONArray().also { a -> cameras.forEach { a.put(it.toJson()) } })
@@ -202,10 +215,11 @@ data class AppSettings(
         o.put("calendarIds", JSONArray().also { a -> calendarIds.forEach { a.put(it) } })
         o.put("calendarDays", calendarDays)
         o.put("zmanimPlacement", zmanimPlacement.name).put("candleMinutes", candleMinutes)
-        o.put("mzUser", mzUser).put("mzKey", mzKey).put("mzLocationId", mzLocationId)
-        o.put("mzLocationName", mzLocationName).put("mzPlacement", mzPlacement.name).put("mzTitle", mzTitle)
-        o.put("mzFields", JSONArray().also { a -> mzFields.forEach { a.put(it.toJson()) } })
-        o.put("mzShowSeconds", mzShowSeconds).put("mzDimPast", mzDimPast)
+        o.put("zSource", zSource.name).put("zZip", zZip).put("zCityId", zCityId).put("zNames", zNames.name)
+        o.put("zFields", JSONArray().also { a -> zFields.forEach { a.put(it.toJson()) } })
+        o.put("zPlacement", zPlacement.name).put("zDimPast", zDimPast).put("zFeedTextSp", zFeedTextSp)
+        o.put("cardHeights", intMapToJson(cardHeights)).put("cardWidths", intMapToJson(cardWidths))
+        o.put("monthShowList", monthShowList)
         o.put("widgets", JSONArray().also { a ->
             widgets.forEach {
                 a.put(JSONObject().put("id", it.id).put("heightDp", it.heightDp).put("placement", it.placement.name))
@@ -237,9 +251,11 @@ data class AppSettings(
                     )
                 }
             }
-            val mzFields = mutableListOf<MzField>()
-            o.optJSONArray("mzFields")?.let { a ->
-                for (i in 0 until a.length()) a.optJSONObject(i)?.let { j -> MzField.fromJson(j)?.let { mzFields += it } }
+            val zArr = o.optJSONArray("zFields")
+            val zFields = if (zArr == null) DEFAULT_ZFIELDS else {
+                val l = mutableListOf<ZField>()
+                for (i in 0 until zArr.length()) zArr.optJSONObject(i)?.let { j -> ZField.fromJson(j)?.let { l += it } }
+                l
             }
             return AppSettings(
                 cameras = cams,
@@ -273,15 +289,17 @@ data class AppSettings(
                 calendarDays = o.optInt("calendarDays", d.calendarDays),
                 zmanimPlacement = enumOr(o.optString("zmanimPlacement"), d.zmanimPlacement),
                 candleMinutes = o.optInt("candleMinutes", d.candleMinutes),
-                mzUser = o.optString("mzUser", d.mzUser),
-                mzKey = o.optString("mzKey", d.mzKey),
-                mzLocationId = o.optString("mzLocationId", d.mzLocationId),
-                mzLocationName = o.optString("mzLocationName", d.mzLocationName),
-                mzPlacement = enumOr(o.optString("mzPlacement"), d.mzPlacement),
-                mzTitle = o.optString("mzTitle", "").ifBlank { d.mzTitle },
-                mzFields = mzFields,
-                mzShowSeconds = o.optBoolean("mzShowSeconds", d.mzShowSeconds),
-                mzDimPast = o.optBoolean("mzDimPast", d.mzDimPast),
+                zSource = enumOr(o.optString("zSource"), d.zSource),
+                zZip = o.optString("zZip", d.zZip),
+                zCityId = o.optString("zCityId", d.zCityId),
+                zNames = enumOr(o.optString("zNames"), d.zNames),
+                zFields = zFields,
+                zPlacement = enumOr(o.optString("zPlacement"), d.zPlacement),
+                zDimPast = o.optBoolean("zDimPast", d.zDimPast),
+                zFeedTextSp = o.optInt("zFeedTextSp", d.zFeedTextSp),
+                cardHeights = intMapFromJson(o.optJSONObject("cardHeights")),
+                cardWidths = intMapFromJson(o.optJSONObject("cardWidths")),
+                monthShowList = o.optBoolean("monthShowList", d.monthShowList),
                 widgets = widgets,
                 widgetsInteractive = o.optBoolean("widgetsInteractive", d.widgetsInteractive),
                 pin = o.optString("pin", d.pin),
