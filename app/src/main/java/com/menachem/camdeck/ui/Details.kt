@@ -43,16 +43,18 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.menachem.camdeck.data.AppSettings
+import com.menachem.camdeck.data.CustomEvent
+import com.menachem.camdeck.data.Prefs
 import com.menachem.camdeck.data.ZNames
 import com.menachem.camdeck.info.CalEvent
 import com.menachem.camdeck.info.CalendarRepository
 import com.menachem.camdeck.info.DailyZmanim
+import com.menachem.camdeck.info.EventStore
 import com.menachem.camdeck.info.HebcalMonth
 import com.menachem.camdeck.info.HebrewDate
 import com.menachem.camdeck.info.HolidayItem
 import com.menachem.camdeck.info.Weather
 import com.menachem.camdeck.info.WeatherRepository
-import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.time.DayOfWeek
 import java.time.LocalDate
@@ -65,18 +67,16 @@ import java.util.Locale
 import kotlin.math.roundToInt
 
 /**
- * Large pop-up used by the weather and calendar cards. Closes itself after a few minutes so the
- * camera is never left covered on a wall display.
+ * Large pop-up used by the weather and calendar cards. Closes itself when nobody has touched the
+ * screen for the time set in Settings → Always on, so the camera is never left covered.
  */
 @Composable
 private fun DetailDialog(title: String, subtitle: String, onDismiss: () -> Unit, actions: @Composable () -> Unit = {}, content: @Composable ColumnScope.() -> Unit) {
-    LaunchedEffect(Unit) {
-        delay(3 * 60_000L)
-        onDismiss()
-    }
+    ReturnWhenIdle(Prefs.current.homeReturnSec) { onDismiss() }
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Column(
             Modifier
+                .trackTouches()
                 .fillMaxWidth(0.94f)
                 .fillMaxHeight(0.92f)
                 .clip(RoundedCornerShape(24.dp))
@@ -252,7 +252,10 @@ private fun eventTime(ev: CalEvent, use24h: Boolean): String {
     return f.format(Date(ev.begin)) + " \u2013 " + f.format(Date(ev.end))
 }
 
-/** Big month view: every cell lists its holidays and your events. Tap a day for its details. */
+/**
+ * Big month view: every cell lists its holidays and events. Tap a day for its details, where
+ * events can be added; tap one of your events to edit it.
+ */
 @Composable
 fun CalendarDetailDialog(s: AppSettings, onDismiss: () -> Unit) {
     val context = LocalContext.current
@@ -264,7 +267,10 @@ fun CalendarDetailDialog(s: AppSettings, onDismiss: () -> Unit) {
     val items = all[shown.toString()].orEmpty()
     val byDate = remember(items) { items.groupBy { it.date } }
     var events by remember { mutableStateOf<Map<LocalDate, List<CalEvent>>>(emptyMap()) }
-    LaunchedEffect(shown, s.calendarIds) { events = CalendarRepository.monthEvents(context, shown, s.calendarIds) }
+    val live by Prefs.settings.collectAsState()
+    LaunchedEffect(shown, s.calendarIds, live.customEvents) { events = CalendarRepository.monthEvents(context, shown, s.calendarIds) }
+    // null = closed; otherwise (event to edit, or null for a new one) and its day
+    var editing by remember { mutableStateOf<Pair<CustomEvent?, LocalDate>?>(null) }
     val cells = remember(shown) { buildCells(shown) }
     val hebrew = s.hebrewDateHebrew
     val title = shown.month.getDisplayName(TextStyle.FULL, Locale.getDefault()) + " " + shown.year
@@ -302,10 +308,13 @@ fun CalendarDetailDialog(s: AppSettings, onDismiss: () -> Unit) {
             }
             DayDetails(
                 selected, byDate[selected].orEmpty(), events[selected].orEmpty(), s,
-                Modifier.weight(1f).fillMaxHeight()
+                Modifier.weight(1f).fillMaxHeight(),
+                onAdd = { editing = null to selected },
+                onEdit = { id -> live.customEvents.firstOrNull { it.id == id }?.let { editing = it to selected } }
             )
         }
     }
+    editing?.let { (ev, day) -> EventEditorDialog(ev, day) { editing = null } }
 }
 
 @Composable
@@ -362,7 +371,10 @@ private fun BigDayCell(
         }
         events.forEach { ev ->
             if (used < maxLines) {
-                Text(ev.title, color = Palette.Good, fontSize = 10.sp, lineHeight = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(
+                    ev.title, color = if (ev.customId.isNotEmpty()) Color(EventStore.RED) else Palette.Good,
+                    fontSize = 10.sp, lineHeight = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis
+                )
                 used++
             }
         }
@@ -372,7 +384,15 @@ private fun BigDayCell(
 }
 
 @Composable
-private fun DayDetails(day: LocalDate, holidays: List<HolidayItem>, events: List<CalEvent>, s: AppSettings, modifier: Modifier) {
+private fun DayDetails(
+    day: LocalDate,
+    holidays: List<HolidayItem>,
+    events: List<CalEvent>,
+    s: AppSettings,
+    modifier: Modifier,
+    onAdd: () -> Unit,
+    onEdit: (String) -> Unit,
+) {
     val zst by DailyZmanim.state.collectAsState()
     val context = LocalContext.current
     Column(
@@ -390,20 +410,33 @@ private fun DayDetails(day: LocalDate, holidays: List<HolidayItem>, events: List
                 Text(itemTitle(h, s.hebrewDateHebrew), color = itemColor(h), fontSize = 14.sp, modifier = Modifier.padding(vertical = 1.dp))
             }
         }
-        SectionLabel("Your events")
-        if (!CalendarRepository.hasPermission(context)) {
-            Text("Allow calendar access in Settings \u2192 Weather & calendar.", color = Palette.TextDim, fontSize = 13.sp)
-        } else if (events.isEmpty()) {
-            Text("Nothing scheduled.", color = Palette.TextDim, fontSize = 13.sp)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.weight(1f)) { SectionLabel("Events") }
+            TextButton(onClick = onAdd) { Text("+ Add event") }
+        }
+        if (events.isEmpty()) {
+            Text(
+                if (CalendarRepository.hasPermission(context)) "Nothing scheduled." else "Nothing added. (Tablet calendar not allowed yet.)",
+                color = Palette.TextDim, fontSize = 13.sp
+            )
         }
         events.forEach { ev ->
-            Row(Modifier.fillMaxWidth().padding(vertical = 3.dp), verticalAlignment = Alignment.CenterVertically) {
+            val mine = ev.customId.isNotEmpty()
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .then(if (mine) Modifier.clickable { onEdit(ev.customId) } else Modifier)
+                    .padding(vertical = 3.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
                 Box(Modifier.width(4.dp).height(30.dp).background(Color(ev.color or 0xFF000000.toInt()), RoundedCornerShape(2.dp)))
                 Spacer(Modifier.width(8.dp))
-                Column {
-                    Text(ev.title, color = Palette.Text, fontSize = 14.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Column(Modifier.weight(1f)) {
+                    Text(ev.title, color = if (mine) Color(EventStore.RED) else Palette.Text, fontSize = 14.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     Text(eventTime(ev, s.use24h) + if (ev.calendarName.isNotBlank()) "  \u00B7  ${ev.calendarName}" else "", color = Palette.TextDim, fontSize = 11.sp, maxLines = 1)
                 }
+                if (mine) Text("Edit", color = Palette.Accent, fontSize = 12.sp)
             }
         }
         // Today's zmanim are already loaded; show them all here.
