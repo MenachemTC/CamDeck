@@ -47,7 +47,7 @@ enum class OrientationMode(val label: String) {
 enum class ZSpot(val label: String) {
     UNDER_FEED("Under the camera"),
     CARD("Zmanim card"),
-    CLOCK("Clock bar"),
+    CLOCK("Next to the time"),
     OFF("Not shown")
 }
 
@@ -137,7 +137,7 @@ data class AppSettings(
     val layout: LayoutMode = LayoutMode.SIDE_PANEL,
     val panelSide: PanelSide = PanelSide.RIGHT,
     val panelWidthPct: Int = 32,
-    val stripHeightDp: Int = 200,        // height of cards placed above/below the camera
+    val stripHeightDp: Int = 200,        // max height of cards placed above/below the camera
     val orientation: OrientationMode = OrientationMode.LANDSCAPE,
 
     val clockPlacement: ClockPlacement = ClockPlacement.TOP,
@@ -181,6 +181,11 @@ data class AppSettings(
     val cardHeights: Map<String, Int> = emptyMap(),   // dp, side panel
     val cardWidths: Map<String, Int> = emptyMap(),    // relative width x10, above/below the camera
     val monthShowList: Boolean = true,                // holiday list under the month grid
+    val monthListCandles: Boolean = true,             // candle lighting / havdalah in that list
+    val monthCompactHeader: Boolean = true,           // no month title when the clock already shows the date
+    val hebrewDateHebrew: Boolean = false,            // Hebrew date in Hebrew letters
+    val clockShowParsha: Boolean = true,              // parsha + today's holiday next to the date
+    val zFeedOverlay: Boolean = true,                 // zmanim drawn over the bottom of the video
 
     val widgets: List<WidgetSlot> = emptyList(),
     val widgetsInteractive: Boolean = false,   // locked: widgets are display-only
@@ -219,7 +224,9 @@ data class AppSettings(
         o.put("zFields", JSONArray().also { a -> zFields.forEach { a.put(it.toJson()) } })
         o.put("zPlacement", zPlacement.name).put("zDimPast", zDimPast).put("zFeedTextSp", zFeedTextSp)
         o.put("cardHeights", intMapToJson(cardHeights)).put("cardWidths", intMapToJson(cardWidths))
-        o.put("monthShowList", monthShowList)
+        o.put("monthShowList", monthShowList).put("monthListCandles", monthListCandles)
+        o.put("monthCompactHeader", monthCompactHeader).put("hebrewDateHebrew", hebrewDateHebrew)
+        o.put("clockShowParsha", clockShowParsha).put("zFeedOverlay", zFeedOverlay)
         o.put("widgets", JSONArray().also { a ->
             widgets.forEach {
                 a.put(JSONObject().put("id", it.id).put("heightDp", it.heightDp).put("placement", it.placement.name))
@@ -300,6 +307,11 @@ data class AppSettings(
                 cardHeights = intMapFromJson(o.optJSONObject("cardHeights")),
                 cardWidths = intMapFromJson(o.optJSONObject("cardWidths")),
                 monthShowList = o.optBoolean("monthShowList", d.monthShowList),
+                monthListCandles = o.optBoolean("monthListCandles", d.monthListCandles),
+                monthCompactHeader = o.optBoolean("monthCompactHeader", d.monthCompactHeader),
+                hebrewDateHebrew = o.optBoolean("hebrewDateHebrew", d.hebrewDateHebrew),
+                clockShowParsha = o.optBoolean("clockShowParsha", d.clockShowParsha),
+                zFeedOverlay = o.optBoolean("zFeedOverlay", d.zFeedOverlay),
                 widgets = widgets,
                 widgetsInteractive = o.optBoolean("widgetsInteractive", d.widgetsInteractive),
                 pin = o.optString("pin", d.pin),

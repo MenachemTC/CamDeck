@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -65,6 +66,7 @@ import com.menachem.camdeck.data.Prefs
 import com.menachem.camdeck.data.ZSpot
 import com.menachem.camdeck.info.CalendarRepository
 import com.menachem.camdeck.info.DailyZmanim
+import com.menachem.camdeck.info.HebcalMonth
 import com.menachem.camdeck.info.WeatherRepository
 import com.menachem.camdeck.info.ZmanimRepository
 import com.menachem.camdeck.kiosk.KioskHelper
@@ -77,6 +79,7 @@ import com.menachem.camdeck.util.NetworkMonitor
 import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.time.LocalDate
+import java.time.YearMonth
 import java.util.Date
 import java.util.Locale
 import kotlin.math.ceil
@@ -130,6 +133,17 @@ fun Dashboard(activity: MainActivity, settings: AppSettings, onOpenSettings: () 
                 }
             }
             delay(if (lastDate == today) 60_000L else 5 * 60_000L)
+        }
+    }
+    // Parsha / today's holiday next to the date: keep this month and next month of Hebcal data loaded
+    // even when the month calendar card is hidden.
+    LaunchedEffect(settings.clockShowParsha, settings.showHebrewDate, settings.weatherLat, settings.weatherLon, settings.candleMinutes, online) {
+        if (!settings.clockShowParsha || !settings.showHebrewDate) return@LaunchedEffect
+        while (true) {
+            val ym = YearMonth.now()
+            HebcalMonth.load(ym, Prefs.current)
+            HebcalMonth.load(ym.plusMonths(1), Prefs.current)
+            delay(3 * 3600_000L)
         }
     }
     // Update check: 2 minutes after start, then every 6 hours.
@@ -189,7 +203,7 @@ fun Dashboard(activity: MainActivity, settings: AppSettings, onOpenSettings: () 
 
             @Composable
             fun DashStripRow(isTop: Boolean) {
-                Strip(activity, settings, if (isTop) top else bottom, Modifier.fillMaxWidth().height(stripHeight))
+                Strip(activity, settings, if (isTop) top else bottom, Modifier.fillMaxWidth().heightIn(max = stripHeight))
             }
 
             @Composable
@@ -197,21 +211,28 @@ fun Dashboard(activity: MainActivity, settings: AppSettings, onOpenSettings: () 
                 ClockBar(settings, updateReady, setupIncomplete, onOpenSettings)
             }
 
-            /** The camera with the zmanim row right under it. */
+            /** The camera, with "under the camera" zmanim over its bottom edge or in a slim line below it. */
             @Composable
             fun DashCamera(isLandscape: Boolean, modifier: Modifier) {
-                Column(modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    CameraArea(cams, focusedId, { focusedId = it }, settings, isLandscape, onOpenSettings, Modifier.weight(1f).fillMaxWidth())
-                    ZmanimUnderFeed(settings, Modifier.fillMaxWidth())
+                if (settings.zFeedOverlay) {
+                    Box(modifier) {
+                        CameraArea(cams, focusedId, { focusedId = it }, settings, isLandscape, onOpenSettings, Modifier.fillMaxSize())
+                        ZmanimUnderFeed(settings, Modifier.align(Alignment.BottomCenter).padding(horizontal = 10.dp, vertical = 8.dp), overlay = true)
+                    }
+                } else {
+                    Column(modifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        CameraArea(cams, focusedId, { focusedId = it }, settings, isLandscape, onOpenSettings, Modifier.weight(1f).fillMaxWidth())
+                        ZmanimUnderFeed(settings, Modifier.fillMaxWidth())
+                    }
                 }
             }
 
             if (landscape) {
-                Row(Modifier.fillMaxSize().padding(10.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(Modifier.fillMaxSize().padding(8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (hasSide && settings.panelSide == PanelSide.LEFT) {
                         DashSideColumn(Modifier.width(panelWidth).fillMaxHeight())
                     }
-                    Column(Modifier.weight(1f).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Column(Modifier.weight(1f).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         if (clockTop) DashClock()
                         if (top.isNotEmpty()) DashStripRow(true)
                         DashCamera(true, Modifier.weight(1f).fillMaxWidth())
@@ -223,7 +244,7 @@ fun Dashboard(activity: MainActivity, settings: AppSettings, onOpenSettings: () 
                     }
                 }
             } else {
-                Column(Modifier.fillMaxSize().padding(10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(Modifier.fillMaxSize().padding(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (clockTop) DashClock()
                     if (top.isNotEmpty()) DashStripRow(true)
                     DashCamera(
