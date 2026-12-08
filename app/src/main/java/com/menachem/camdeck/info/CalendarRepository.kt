@@ -27,6 +27,8 @@ data class CalEvent(
     val color: Int,
     val calendarName: String,
     val customId: String = "",   // set for events added in CamDeck
+    val location: String = "",
+    val description: String = "",
 )
 
 data class CalInfo(val id: Long, val name: String, val account: String, val color: Int)
@@ -81,7 +83,7 @@ object CalendarRepository {
         try {
             context.contentResolver.query(
                 builder.build(),
-                arrayOf("title", "begin", "end", "allDay", "displayColor", "calendar_id", "calendar_displayName", "event_id"),
+                arrayOf("title", "begin", "end", "allDay", "displayColor", "calendar_id", "calendar_displayName", "event_id", "eventLocation", "description"),
                 null, null, "begin ASC"
             )?.use { c ->
                 while (c.moveToNext()) {
@@ -95,6 +97,8 @@ object CalendarRepository {
                         allDay = c.getInt(3) == 1,
                         color = c.getInt(4),
                         calendarName = c.getString(6) ?: "",
+                        location = c.getString(8) ?: "",
+                        description = c.getString(9) ?: "",
                     )
                     if (ev.allDay || ev.end > now) out += ev
                 }
@@ -159,7 +163,7 @@ object CalendarRepository {
         try {
             context.contentResolver.query(
                 builder.build(),
-                arrayOf("title", "begin", "end", "allDay", "displayColor", "calendar_id", "calendar_displayName", "event_id"),
+                arrayOf("title", "begin", "end", "allDay", "displayColor", "calendar_id", "calendar_displayName", "event_id", "eventLocation", "description"),
                 null, null, "begin ASC"
             )?.use { c ->
                 while (c.moveToNext()) {
@@ -172,6 +176,8 @@ object CalendarRepository {
                         allDay = c.getInt(3) == 1,
                         color = c.getInt(4),
                         calendarName = c.getString(6) ?: "",
+                        location = c.getString(8) ?: "",
+                        description = c.getString(9) ?: "",
                     )
                     val z = if (ev.allDay) ZoneOffset.UTC else zone
                     val d0 = Instant.ofEpochMilli(ev.begin).atZone(z).toLocalDate()
