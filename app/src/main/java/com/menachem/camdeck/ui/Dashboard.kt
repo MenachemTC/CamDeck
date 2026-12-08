@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -54,6 +55,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -70,6 +72,7 @@ import com.menachem.camdeck.info.CalendarRepository
 import com.menachem.camdeck.info.DailyZmanim
 import com.menachem.camdeck.info.HebcalMonth
 import com.menachem.camdeck.info.WeatherRepository
+import com.menachem.camdeck.kiosk.CrashGuard
 import com.menachem.camdeck.kiosk.KioskHelper
 import com.menachem.camdeck.player.CameraSession
 import com.menachem.camdeck.player.StreamState
@@ -93,6 +96,8 @@ fun Dashboard(activity: MainActivity, settings: AppSettings, onOpenSettings: () 
     // One camera enlarged out of several: back to the normal view when nobody touches the screen.
     if (focusedId != null) ReturnWhenIdle(settings.homeReturnSec) { focusedId = null }
     val online by NetworkMonitor.online.collectAsState()
+    // Read here so leaving safe mode redraws the panels (widgets come back).
+    val crash by CrashGuard.info.collectAsState()
 
     // Background refresh loops. Each is a separate coroutine; the network work runs on
     // Dispatchers.IO, so a slow server never blocks the video, the clock or another card.
@@ -260,6 +265,44 @@ fun Dashboard(activity: MainActivity, settings: AppSettings, onOpenSettings: () 
                 GearButton(setupIncomplete, onOpenSettings, Modifier.align(Alignment.TopEnd).padding(4.dp).alpha(0.45f))
             }
         }
+        if (crash.safeMode) {
+            SafeModeBanner(
+                crash,
+                onNormal = {
+                    CrashGuard.leaveSafeMode()
+                    activity.widgetHost.startListening()
+                },
+                modifier = Modifier.align(Alignment.BottomCenter).padding(12.dp).widthIn(max = 760.dp)
+            )
+        }
+    }
+}
+
+/** Shown after repeated crashes: what happened, and a button to go back to normal (widgets on). */
+@Composable
+private fun SafeModeBanner(info: CrashGuard.Info, onNormal: () -> Unit, modifier: Modifier) {
+    Row(
+        modifier
+            .background(Color(0xF0B00020), RoundedCornerShape(14.dp))
+            .padding(horizontal = 14.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(Modifier.weight(1f, fill = false)) {
+            Text(
+                "Safe mode: CamDeck kept crashing, so Android widgets are off. Cameras and cards still work.",
+                color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold
+            )
+            if (info.last.isNotBlank()) {
+                val at = if (info.lastAt > 0) SimpleDateFormat("MMM d h:mm a", Locale.US).format(Date(info.lastAt)) + ": " else ""
+                Text(
+                    "Last crash $at${info.last}", color = Color(0xFFFFE0E0), fontSize = 12.sp,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis
+                )
+            }
+            Text("Details: Settings \u2192 Diagnostics", color = Color(0xFFFFE0E0), fontSize = 11.sp)
+        }
+        Spacer(Modifier.width(12.dp))
+        Button(onClick = onNormal) { Text("Try normal mode") }
     }
 }
 
@@ -474,8 +517,12 @@ private fun FrozenOverlay(health: VideoHealth, use24h: Boolean, shape: RoundedCo
             val last = clockText(health.lastFrameWallMs, use24h)
             if (last.isNotBlank()) Text("Last real picture at $last", color = Color(0xFFFFE0E0), fontSize = 15.sp)
             Text(
-                if (health.dataStillFlowing) "Data is still arriving but the picture isn't updating."
-                else "No data from the camera.",
+                when {
+                    health.dataStillFlowing -> "Data is still arriving but the picture isn't updating."
+                    // ExoPlayer can't count received data, so don't claim there is none.
+                    !health.dataKnown -> "The picture stopped updating."
+                    else -> "No data from the camera."
+                },
                 color = Color(0xFFFFE0E0), fontSize = 13.sp, textAlign = TextAlign.Center
             )
         }

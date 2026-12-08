@@ -11,6 +11,7 @@ Single-activity Android app (Kotlin, Jetpack Compose, Material 3), package `com.
 - Workflow: `.github/workflows/android.yml` (shown as *Android APK*). Every push to `main` without `[skip ci]` in the message builds a signed release APK and publishes a GitHub Release `vX.Y.Z` (`CamDeck-X.Y.Z.apk`).
 - On failure the workflow opens an issue **"Build failed: run N"** containing the failed step and the Kotlin/Gradle errors. Read that issue instead of asking the user for logs (Actions logs aren't readable without sign-in). Close stale failure issues after fixing.
 - Multi-file changes: push the parts with `[skip ci]` and let only the final commit build. A build takes about 2 minutes; check about every 90 seconds rather than sleeping for long periods.
+- When rewriting an existing file by hand, prove the copy is exact: undo your edits on a copy and compare its git blob SHA (`git hash-object`) with the SHA GitHub reports for the file. Push only when they match.
 - No Kotlin compiler is available in the assistant sandbox. Review code by reading it carefully: imports, nullability/smart casts, named arguments matching data-class property names, `@Composable` calls only inside composables.
 - Toolchain: JDK 17, Android SDK API 36, build-tools 36.0.0, Gradle 8.14. The SDK package `tools` no longer exists; don't add it back to setup steps.
 - Signing key: `keystore/camdeck.jks.b64`, reused by every build so updates install in place. Never regenerate it.
@@ -41,6 +42,7 @@ Roles of `player/`, `kiosk/` and `update/` are summarised from their names and p
 | `info/InviteScanner.kt`, `info/InviteDates.kt` | Invitation photo → vision model → fields; Hebrew date parsing is done locally (ICU), not by the model |
 | `player/` | libVLC / ExoPlayer wrappers, stall detection, NOT LIVE logic |
 | `kiosk/` | Device-owner admin receivers, keep-alive, watchdog |
+| `kiosk/CrashGuard.kt` | Crash history; backs off relaunches (3 s → 30 s → 2 min → 10 min) and starts in safe mode (no Android widgets, red banner) after 3 crashes in 10 min |
 | `update/` | In-app updater using GitHub Releases |
 | `ui/Dashboard.kt`, `ui/Panels.kt` | Main screen, clock bar, cards and their placement (month card has the invitation Scan button) |
 | `ui/ZmanimViews.kt` | Zmanim chips/lines/cards and the Zmanim settings section |
@@ -49,6 +51,7 @@ Roles of `player/`, `kiosk/` and `update/` are summarised from their names and p
 | `ui/SettingsScreen.kt`, `ui/SettingsComponents.kt`, `ui/WeatherSettings.kt` | Settings; reuse `SettingsCard`, `ChoiceRow`, `SliderRow`, `SwitchRow`, `Hint`, `SectionHeader` |
 | `ui/EventEditor.kt`, `ui/InviteScan.kt` | Event editor (review-before-save), scanner UI with in-app front camera (CameraX) |
 | `util/EventLog.kt`, `util/NetUtil.kt` | Diagnostics log (`EventLog.log(tag, msg)`), HTTP helpers |
+| `util/SunCalc.kt` | Offline sunrise/sunset/tzeis (8.5°) from lat/lon; last fallback for the Hebrew-date rollover and NWS sunrise/sunset |
 
 ## Conventions
 

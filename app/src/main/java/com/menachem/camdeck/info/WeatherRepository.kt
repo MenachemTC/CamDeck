@@ -5,6 +5,7 @@ import com.menachem.camdeck.data.Prefs
 import com.menachem.camdeck.data.WeatherSource
 import com.menachem.camdeck.util.EventLog
 import com.menachem.camdeck.util.NetUtil
+import com.menachem.camdeck.util.SunCalc
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import org.json.JSONArray
@@ -85,9 +86,23 @@ object WeatherRepository {
     val error: StateFlow<String?> = _error
     private var cacheLoaded = false
 
+    /**
+     * Shows the last forecast at start-up, before the network is up, for every source. The card
+     * marks it as old ("Updated 3 h ago") until a refresh succeeds. Before, only Open-Meteo replies
+     * were kept, so with the National Weather Service (the default) or Google the card was empty
+     * after every reboot.
+     */
     private fun loadCache() {
         if (cacheLoaded) return
         cacheLoaded = true
+        Prefs.getCache("weather_obj")?.let { raw ->
+            try {
+                _state.value = clean(fromJson(JSONObject(raw)))
+                return
+            } catch (_: Exception) {
+            }
+        }
+        // Older versions: raw Open-Meteo reply.
         val raw = Prefs.getCache("weather") ?: return
         try {
             val o = JSONObject(raw)
@@ -129,6 +144,11 @@ object WeatherRepository {
         }
         _state.value = clean(primary)
         _error.value = null
+        try {
+            Prefs.putCache("weather_obj", toJson(primary).toString())
+        } catch (e: Exception) {
+            EventLog.log("Weather", "Could not save the forecast for next start: ${e.message}")
+        }
     }
 
     // ---------------------------------------------------------------- Open-Meteo
@@ -192,8 +212,10 @@ object WeatherRepository {
         val first = hours.firstOrNull()
         val windText = hourly.optJSONObject(0)?.optString("windSpeed").orEmpty()
         val wind = Regex("""\d+""").findAll(windText).map { it.value.toDouble() }.maxOrNull() ?: 0.0
-        // NWS has no sunrise/sunset: take them from today's zmanim when loaded.
-        val z = DailyZmanim.state.value.day?.takeIf { it.date == LocalDate.now() }
+        // NWS has no sunrise/sunset: take them from today's zmanim when loaded, otherwise calculate
+        // them on the tablet (before, they stayed empty until the next refresh after the zmanim).
+        val today = LocalDate.now()
+        val z = DailyZmanim.state.value.day?.takeIf { it.date == today }
         return Weather(
             temp = first?.temp ?: 0.0,
             feelsLike = first?.temp ?: 0.0,
@@ -203,8 +225,8 @@ object WeatherRepository {
             humidity = humidity,
             hours = hours,
             days = days,
-            sunrise = z?.entries?.firstOrNull { it.key == "netz" }?.time,
-            sunset = z?.entries?.firstOrNull { it.key == "shkiah" }?.time,
+            sunrise = z?.entries?.firstOrNull { it.key == "netz" }?.time ?: SunCalc.sunrise(today, lat, lon),
+            sunset = z?.entries?.firstOrNull { it.key == "shkiah" }?.time ?: SunCalc.sunset(today, lat, lon),
             fahrenheit = s.fahrenheit,
             fetchedAt = now,
             condText = hourly.optJSONObject(0)?.optString("shortForecast").orEmpty(),
@@ -483,6 +505,70 @@ object WeatherRepository {
             sunset = parseTime(sunsets?.optString(0)),
             fahrenheit = fahrenheit,
             fetchedAt = fetchedAt,
+        )
+    }
+
+    // ---------------------------------------------------------------- saved copy (any source)
+
+    /** JSON can't hold NaN (a missing temperature); store 0 instead of failing the whole save. */
+    private fun num(v: Double): Double = if (v.isNaN() || v.isInfinite()) 0.0 else v
+
+    private fun toJson(w: Weather): JSONObject {
+        val hours = JSONArray()
+        w.hours.forEach { h ->
+            hours.put(
+                JSONObject().put("t", h.time.toString()).put("c", h.code).put("tp", num(h.temp))
+                    .put("p", h.precipPct).put("d", h.isDay).put("a", num(h.precipAmount))
+            )
+        }
+        val days = JSONArray()
+        w.days.forEach { d ->
+            days.put(
+                JSONObject().put("dt", d.date.toString()).put("c", d.code).put("mx", num(d.max)).put("mn", num(d.min))
+                    .put("p", d.precipPct).put("a", num(d.precipAmount)).put("uv", num(d.uvMax)).put("w", num(d.windMax))
+                    .put("sr", d.sunrise?.toString() ?: "").put("ss", d.sunset?.toString() ?: "")
+            )
+        }
+        return JSONObject()
+            .put("temp", num(w.temp)).put("feels", num(w.feelsLike)).put("code", w.code).put("isDay", w.isDay)
+            .put("wind", num(w.wind)).put("hum", w.humidity)
+            .put("sr", w.sunrise?.toString() ?: "").put("ss", w.sunset?.toString() ?: "")
+            .put("f", w.fahrenheit).put("at", w.fetchedAt).put("cond", w.condText).put("src", w.source)
+            .put("hours", hours).put("days", days)
+    }
+
+    private fun fromJson(o: JSONObject): Weather {
+        val ha = o.optJSONArray("hours") ?: JSONArray()
+        val hours = (0 until ha.length()).mapNotNull { i ->
+            val h = ha.optJSONObject(i) ?: return@mapNotNull null
+            val t = parseTime(h.optString("t")) ?: return@mapNotNull null
+            HourForecast(t, h.optInt("c"), h.optDouble("tp", 0.0), h.optInt("p"), h.optBoolean("d", true), h.optDouble("a", 0.0))
+        }
+        val da = o.optJSONArray("days") ?: JSONArray()
+        val days = (0 until da.length()).mapNotNull { i ->
+            val d = da.optJSONObject(i) ?: return@mapNotNull null
+            val date = try { LocalDate.parse(d.optString("dt")) } catch (_: Exception) { null } ?: return@mapNotNull null
+            DayForecast(
+                date, d.optInt("c"), d.optDouble("mx", 0.0), d.optDouble("mn", 0.0), d.optInt("p"),
+                d.optDouble("a", 0.0), d.optDouble("uv", 0.0), d.optDouble("w", 0.0),
+                parseTime(d.optString("sr")), parseTime(d.optString("ss")),
+            )
+        }
+        return Weather(
+            temp = o.optDouble("temp", 0.0),
+            feelsLike = o.optDouble("feels", 0.0),
+            code = o.optInt("code", 3),
+            isDay = o.optBoolean("isDay", true),
+            wind = o.optDouble("wind", 0.0),
+            humidity = o.optInt("hum", 0),
+            hours = hours,
+            days = days,
+            sunrise = parseTime(o.optString("sr")),
+            sunset = parseTime(o.optString("ss")),
+            fahrenheit = o.optBoolean("f", true),
+            fetchedAt = o.optLong("at", 0L),
+            condText = o.optString("cond"),
+            source = o.optString("src", "Open-Meteo"),
         )
     }
 
