@@ -64,7 +64,7 @@ import java.time.format.TextStyle
 import java.util.Locale
 import kotlin.math.roundToInt
 
-private data class ZRow(val label: String, val time: LocalDateTime)
+private data class ZRow(val key: String, val label: String, val time: LocalDateTime)
 
 /** Hebrew day abbreviations, indexed by DayOfWeek.value (Monday = 1 ... Sunday = 7). */
 private val HE_DAYS = arrayOf("", "\u05D1\u05F3", "\u05D2\u05F3", "\u05D3\u05F3", "\u05D4\u05F3", "\u05D5\u05F3", "\u05E9\u05F4\u05E7", "\u05D0\u05F3")
@@ -119,10 +119,10 @@ private fun zRows(s: AppSettings, day: DailyZmanim.Day?, spot: ZSpot, weekly: Ma
                 hebrew -> " " + HE_DAYS[t.dayOfWeek.value]
                 else -> " " + t.dayOfWeek.getDisplayName(TextStyle.SHORT, Locale.getDefault())
             }
-            return@mapNotNull ZRow(base + dayTag, t)
+            return@mapNotNull ZRow(key, base + dayTag, t)
         }
         val e = day?.entries?.firstOrNull { it.key == key } ?: return@mapNotNull null
-        ZRow(f.label.ifBlank { DailyZmanim.label(key, hebrew, e) }, e.time)
+        ZRow(key, f.label.ifBlank { DailyZmanim.label(key, hebrew, e) }, e.time)
     }
 }
 
@@ -216,6 +216,25 @@ fun SpreadRow(modifier: Modifier = Modifier, fill: Boolean = true, minGap: Dp = 
     }
 }
 
+/**
+ * Which zman gets the highlight (and the countdown):
+ *  - the first one still ahead *today*. Before, on a weekday evening after the day's zmanim had
+ *    passed, Friday's candle lighting (days away) took the highlight;
+ *  - during Shabbos / Yom Tov (candle lighting passed, the end still ahead, under ~3 days apart),
+ *    "Shabbos/Yom Tov ends" is also eligible, so it stays highlighted through Friday night.
+ * Times that passed are dimmed separately (see [ZChip]); weekly times on other days are neither.
+ */
+private fun nextToHighlight(rows: List<ZRow>, weekly: Map<String, LocalDateTime>, now: LocalDateTime): ZRow? {
+    val today = now.toLocalDate()
+    val candles = weekly["candles"]
+    val ends = weekly["shabbosEnds"]
+    val inShabbos = candles != null && ends != null && !candles.isAfter(now) && ends.isAfter(now) &&
+        Duration.between(candles, ends).toHours() < 80
+    return rows.filter { r ->
+        r.time.isAfter(now) && (r.time.toLocalDate() == today || (inShabbos && r.key == "shabbosEnds"))
+    }.minByOrNull { it.time }
+}
+
 private fun countdown(now: LocalDateTime, t: LocalDateTime): String {
     val m = Duration.between(now, t).toMinutes()
     return when {
@@ -266,9 +285,11 @@ private fun ZLine(s: AppSettings, spot: ZSpot, modifier: Modifier, twoLine: Bool
     val months by HebcalMonth.data.collectAsState()
     val now = rememberNowMinute()
     val weekly = remember(st, months, now) { upcomingTimes(months, now) }
-    val rows = zRows(s, st.day, spot, weekly)
-    val next = rows.filter { it.time.isAfter(now) }.minByOrNull { it.time }
-    val note = staleNote(st.day, st.error, s)
+    // Today's preloaded copy wins over a day that couldn't be refreshed (offline at midnight).
+    val day = DailyZmanim.current(st, now.toLocalDate())
+    val rows = zRows(s, day, spot, weekly)
+    val next = nextToHighlight(rows, weekly, now)
+    val note = staleNote(day, st.error, s)
     val dir = if (s.zNames == ZNames.HEBREW) LayoutDirection.Rtl else LayoutDirection.Ltr
     CompositionLocalProvider(LocalLayoutDirection provides dir) {
         if (rows.isEmpty()) {
@@ -457,7 +478,7 @@ fun ZmanimSettings(s: AppSettings) {
 
     SectionHeader("4. Which zmanim", "Tap where each one goes, or \"Off\". Arrows change the order.")
     SettingsCard {
-        val day = st.day
+        val day = DailyZmanim.current(st)
         val chosen = s.zFields.map { it.ck() }.distinct()
         val keys = (DailyZmanim.NAMES.keys + (day?.entries?.map { it.key } ?: emptyList()) + chosen).distinct()
         val ordered = chosen + keys.filter { it !in chosen }
