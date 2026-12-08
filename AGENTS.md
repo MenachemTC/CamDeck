@@ -21,7 +21,7 @@ Single-activity Android app (Kotlin, Jetpack Compose, Material 3), package `com.
 The tool path used to write files into this repo **replaces web-address host names with the placeholder `<scrubbed-url-domain>`**. It broke `AndroidManifest.xml`, drawable XML namespaces and API endpoints before.
 
 - In Kotlin, build hosts from pieces: `"https://" + listOf("www", "hebcal", "com").joinToString(".")`. Every network call in the app already does this. Do the same in new code.
-- Avoid literal `<scrubbed-url-domain> / `www.` addresses in any file you push, including Markdown.
+- Avoid literal web addresses (a scheme followed by a host name) in any file you push, including Markdown: the filter rewrites them there too, and nothing repairs `.md` files.
 - `scripts/restore-urls.py` runs first in the workflow and repairs known files (manifest, launcher/notification drawables, `WeatherRepository.kt`, `JewishCalendar.kt`), committing the fix as github-actions ("Restore host names … [skip ci]"). If you add a file that must contain a literal host (XML namespaces), add it to `FIXES` in that script with the hosts in order. The script fails the build if placeholders remain in any `.xml`, `.kt` or `.kts` file.
 - After pushing, pull from the repo again before editing further: the bot's restore commit changes files.
 
