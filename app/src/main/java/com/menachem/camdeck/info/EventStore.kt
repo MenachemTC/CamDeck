@@ -8,6 +8,7 @@ import android.content.pm.PackageManager
 import android.provider.CalendarContract
 import androidx.core.content.ContextCompat
 import com.menachem.camdeck.data.AppSettings
+import com.menachem.camdeck.data.AutoBackup
 import com.menachem.camdeck.data.CustomEvent
 import com.menachem.camdeck.data.Prefs
 import com.menachem.camdeck.data.Repeat
@@ -148,6 +149,22 @@ object EventStore {
         }
     }
 
+    /**
+     * Re-syncs every event to the calendar: updates existing copies, re-creates copies that were
+     * deleted in the calendar app, and adds events saved while calendar access was off. Run once a
+     * day by [AutoBackup], when the sync switch is turned on, and from "Sync now".
+     */
+    fun syncAll(context: Context) {
+        val app = context.applicationContext
+        scope.launch {
+            mutex.withLock {
+                val ids = Prefs.current.customEvents.map { it.id }
+                ids.forEach { mirror(app, it) }
+                if (ids.isNotEmpty()) EventLog.log("Events", "Synced ${ids.size} event(s) to the calendar")
+            }
+        }
+    }
+
     /** Calendars on the tablet that CamDeck may write to. */
     fun writableCalendars(context: Context): List<CalInfo> {
         if (!canWrite(context)) return emptyList()
@@ -172,6 +189,10 @@ object EventStore {
 
     private fun mirror(context: Context, id: String) {
         val ev = Prefs.current.customEvents.firstOrNull { it.id == id } ?: return
+        if (!AutoBackup.calendarSyncOn()) {
+            _status.value = "Calendar sync is off (switch below)."
+            return
+        }
         if (!canWrite(context)) {
             _status.value = "Not backed up yet: allow calendar access in Settings \u2192 Calendar & events."
             return
@@ -186,6 +207,7 @@ object EventStore {
             var phoneId = ev.phoneEventId
             var updated = 0
             if (phoneId > 0) {
+                // A copy deleted in the calendar app makes update() return 0, so it's re-created below.
                 updated = context.contentResolver.update(ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, phoneId), v, null, null)
             }
             if (updated == 0) {

@@ -2,6 +2,7 @@ package com.menachem.camdeck
 
 import android.app.Application
 import android.util.Log
+import com.menachem.camdeck.data.AutoBackup
 import com.menachem.camdeck.data.Prefs
 import com.menachem.camdeck.kiosk.CrashGuard
 import com.menachem.camdeck.kiosk.Notifications
@@ -19,6 +20,8 @@ class CamDeckApp : Application() {
         NetworkMonitor.init(this)
         Notifications.ensureChannel(this)
         Watchdog.schedulePeriodic(this)
+        // Backup file in Download/CamDeck and daily calendar re-sync (each has a switch in Settings).
+        AutoBackup.start(this)
         EventLog.log("App", "Process started (v${BuildConfig.VERSION_NAME})")
     }
 
