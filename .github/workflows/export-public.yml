@@ -1,0 +1,134 @@
+name: Export public copy
+
+# Builds a clean public copy of CamDeck (new package name, no signing key, no personal details,
+# single neutral commit author) and pushes it to the public repository.
+#
+# One-time setup, in THIS repository: Settings > Secrets and variables > Actions > New secret
+#   PUBLIC_REPO_TOKEN = a fine-grained token limited to the public repository with
+#     Contents: Read and write, Workflows: Read and write, Secrets: Read and write.
+# Without the token the job still builds and checks the copy and uploads it as an artifact.
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'export/**'
+      - '.github/workflows/export-public.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      NEW_REPO: ${{ github.repository_owner }}/camdeck-android
+      NEW_PKG: app.camdeck
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore host names in the working tree
+        run: python3 scripts/restore-urls.py || true
+
+      - name: Build and check the public tree
+        id: build
+        run: |
+          OUT_DIR="$RUNNER_TEMP/public" SRC_DIR="$PWD" REPORT="$RUNNER_TEMP/report.md" python3 export/make_public.py
+
+      - name: Add the LICENSE (Apache-2.0)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api licenses/apache-2.0 --jq .body > "$RUNNER_TEMP/public/LICENSE"
+          test -s "$RUNNER_TEMP/public/LICENSE"
+
+      - name: Upload the public tree for review
+        uses: actions/upload-artifact@v4
+        with:
+          name: camdeck-public-source
+          path: ${{ runner.temp }}/public
+          include-hidden-files: true
+          retention-days: 14
+
+      - name: Signing key for the public repository (created once, stored only as secrets)
+        id: key
+        env:
+          GH_TOKEN: ${{ secrets.PUBLIC_REPO_TOKEN }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "No PUBLIC_REPO_TOKEN yet: skipping." ; echo "made=false" >> "$GITHUB_OUTPUT" ; exit 0
+          fi
+          if ! names=$(gh secret list --repo "$NEW_REPO" --json name --jq '.[].name' 2>/dev/null); then
+            echo "::warning::The token can't read the public repository's secrets; add 'Secrets: Read and write'. Skipping key setup."
+            echo "made=false" >> "$GITHUB_OUTPUT" ; exit 0
+          fi
+          if echo "$names" | grep -qx CAMDECK_KEYSTORE_B64; then
+            echo "The public repository already has a signing key." ; echo "made=false" >> "$GITHUB_OUTPUT" ; exit 0
+          fi
+          mkdir -p "$RUNNER_TEMP/key"
+          PW=$(openssl rand -base64 36 | tr -dc 'A-Za-z0-9' | head -c 28)
+          echo "::add-mask::$PW"
+          keytool -genkeypair -keystore "$RUNNER_TEMP/key/camdeck-release.jks" -storetype PKCS12 -alias camdeck \
+            -keyalg RSA -keysize 4096 -validity 10000 -storepass "$PW" -keypass "$PW" -dname "CN=CamDeck" >/dev/null
+          base64 -w0 "$RUNNER_TEMP/key/camdeck-release.jks" | gh secret set CAMDECK_KEYSTORE_B64 --repo "$NEW_REPO"
+          printf '%s' "$PW" | gh secret set CAMDECK_STORE_PASSWORD --repo "$NEW_REPO"
+          printf '%s' "$PW" | gh secret set CAMDECK_KEY_PASSWORD --repo "$NEW_REPO"
+          printf 'Keystore: camdeck-release.jks\nAlias: camdeck\nStore and key password: %s\n\nKeep this file and the keystore offline. Every future update must be signed with this key.\n' "$PW" > "$RUNNER_TEMP/key/README-KEEP-SAFE.txt"
+          echo "made=true" >> "$GITHUB_OUTPUT"
+
+      - name: Download link for the new signing key (save it offline, then delete the artifact)
+        if: steps.key.outputs.made == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: camdeck-public-signing-key-KEEP-PRIVATE
+          path: ${{ runner.temp }}/key
+          retention-days: 3
+
+      - name: Push to the public repository
+        env:
+          TOKEN: ${{ secrets.PUBLIC_REPO_TOKEN }}
+        run: |
+          if [ -z "$TOKEN" ]; then
+            {
+              echo "### Public copy built and checked"
+              echo "It was not pushed: add the PUBLIC_REPO_TOKEN secret to this repository, then re-run this job."
+              echo "The checked copy is attached to this run as the 'camdeck-public-source' artifact."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          D1=github; D2=com
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.${D1}.${D2}"
+          HOST="${GITHUB_SERVER_URL#<scrubbed-url-domain>}"
+          REMOTE="<scrubbed-url-domain>"
+          WORK="$RUNNER_TEMP/pubrepo"
+          if git clone --quiet "$REMOTE" "$WORK" 2>/dev/null && git -C "$WORK" rev-parse --verify HEAD >/dev/null 2>&1; then
+            find "$WORK" -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
+          else
+            rm -rf "$WORK" ; mkdir -p "$WORK"
+            git -C "$WORK" init --quiet -b main
+            git -C "$WORK" remote add origin "$REMOTE"
+          fi
+          cp -a "$RUNNER_TEMP/public/." "$WORK/"
+          cd "$WORK"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "Public repository already up to date." >> "$GITHUB_STEP_SUMMARY" ; exit 0
+          fi
+          if git rev-parse --verify HEAD >/dev/null 2>&1; then MSG="Update CamDeck source"; else MSG="CamDeck source"; fi
+          git commit --quiet -m "$MSG"
+          git push --quiet origin HEAD:main
+          echo "### Pushed to $NEW_REPO" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Report a problem
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -s "$RUNNER_TEMP/report.md" ]; then cp "$RUNNER_TEMP/report.md" body.md
+          else echo "The public export failed in run ${{ github.run_number }}. See the run log." > body.md ; fi
+          cat body.md >> "$GITHUB_STEP_SUMMARY"
+          gh issue create --title "Public export failed: run ${{ github.run_number }}" --body-file body.md || true
