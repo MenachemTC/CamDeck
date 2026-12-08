@@ -68,9 +68,11 @@ data class Place(val name: String, val detail: String, val lat: Double, val lon:
  * Every source is turned into the same Weather object, then cleaned up the same way: a rain or
  * snow icon is only kept when rain is actually likely (see [clean]).
  *
- * Host names are assembled from parts so upload tools can't rewrite them.
+ * Addresses are built as SCHEME + HOST + path from separate pieces: the upload path rewrites
+ * anything that looks like a full web address inside a string template.
  */
 object WeatherRepository {
+    private const val SCHEME = "https://"
     private val FORECAST_HOST = listOf("api", "open-meteo", "com").joinToString(".")
     private val GEO_HOST = listOf("geocoding-api", "open-meteo", "com").joinToString(".")
     private val NWS_HOST = listOf("api", "weather", "gov").joinToString(".")
@@ -133,13 +135,13 @@ object WeatherRepository {
 
     private suspend fun fetchOpenMeteo(s: AppSettings, lat: Double, lon: Double, now: Long): Weather {
         val unit = if (s.fahrenheit) "&temperature_unit=fahrenheit&wind_speed_unit=mph&precipitation_unit=inch" else "&wind_speed_unit=kmh"
-        val url = "https://" + FORECAST_HOST + "/v1/forecast" +
-            "?latitude=${fmt(lat)}&longitude=${fmt(lon)}" +
+        val url = SCHEME + FORECAST_HOST + "/v1/forecast" +
+            "?latitude=" + fmt(lat) + "&longitude=" + fmt(lon) +
             "&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m,is_day" +
             "&hourly=temperature_2m,weather_code,precipitation_probability,precipitation,is_day" +
             "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,precipitation_sum," +
             "uv_index_max,wind_speed_10m_max,sunrise,sunset" +
-            "&timezone=auto&forecast_days=10$unit"
+            "&timezone=auto&forecast_days=10" + unit
         val body = NetUtil.httpGet(url)
         val w = parse(JSONObject(body), s.fahrenheit, now)
         Prefs.putCache("weather", JSONObject().put("src", "om").put("body", body).put("f", s.fahrenheit).put("t", now).toString())
@@ -150,13 +152,14 @@ object WeatherRepository {
 
     private suspend fun fetchNws(s: AppSettings, lat: Double, lon: Double, now: Long): Weather {
         val headers = mapOf("User-Agent" to UA, "Accept" to "application/geo+json")
-        val points = JSONObject(NetUtil.httpGet("api.open-meteo.com(Locale.US, "%.4f,%.4f", lat, lon)}", headers))
+        val point = String.format(Locale.US, "%.4f,%.4f", lat, lon)
+        val points = JSONObject(NetUtil.httpGet(SCHEME + NWS_HOST + "/points/" + point, headers))
         val props = points.getJSONObject("properties")
         val hourlyUrl = props.getString("forecastHourly")
         val dailyUrl = props.getString("forecast")
         val units = if (s.fahrenheit) "us" else "si"
-        val hourly = JSONObject(NetUtil.httpGet("$hourlyUrl?units=$units", headers)).getJSONObject("properties").getJSONArray("periods")
-        val daily = JSONObject(NetUtil.httpGet("$dailyUrl?units=$units", headers)).getJSONObject("properties").getJSONArray("periods")
+        val hourly = JSONObject(NetUtil.httpGet(hourlyUrl + "?units=" + units, headers)).getJSONObject("properties").getJSONArray("periods")
+        val daily = JSONObject(NetUtil.httpGet(dailyUrl + "?units=" + units, headers)).getJSONObject("properties").getJSONArray("periods")
         val zone = ZoneId.systemDefault()
 
         val hours = mutableListOf<HourForecast>()
@@ -236,19 +239,19 @@ object WeatherRepository {
     // ---------------------------------------------------------------- Google Weather API
 
     private suspend fun fetchGoogle(s: AppSettings, lat: Double, lon: Double, now: Long): Weather {
-        val base = "geocoding-api.open-meteo.com"
+        val base = SCHEME + GOOGLE_HOST + "/v1"
         val q = "key=" + URLEncoder.encode(s.googleWeatherKey.trim(), "UTF-8") +
-            "&location.latitude=${fmt(lat)}&location.longitude=${fmt(lon)}" +
+            "&location.latitude=" + fmt(lat) + "&location.longitude=" + fmt(lon) +
             "&unitsSystem=" + (if (s.fahrenheit) "IMPERIAL" else "METRIC")
         val zone = ZoneId.systemDefault()
         fun local(ts: String?): LocalDateTime? =
             try { if (ts.isNullOrBlank()) null else Instant.parse(ts).atZone(zone).toLocalDateTime() } catch (_: Exception) { null }
 
-        val cur = JSONObject(NetUtil.httpGet("$base/currentConditions:lookup?$q"))
+        val cur = JSONObject(NetUtil.httpGet(base + "/currentConditions:lookup?" + q))
         // 24 hours (one page = one billable call). 3 calls per refresh, every 20 minutes, is about
         // 6,500 calls a month: inside the 10,000 free.
         val hours = mutableListOf<HourForecast>()
-        val ho = JSONObject(NetUtil.httpGet("$base/forecast/hours:lookup?$q&hours=24&pageSize=24"))
+        val ho = JSONObject(NetUtil.httpGet(base + "/forecast/hours:lookup?" + q + "&hours=24&pageSize=24"))
         val arr = ho.optJSONArray("forecastHours") ?: JSONArray()
         for (i in 0 until arr.length()) {
             val h = arr.getJSONObject(i)
@@ -262,7 +265,7 @@ object WeatherRepository {
                 pr?.optJSONObject("qpf")?.optDouble("quantity", 0.0) ?: 0.0,
             )
         }
-        val dObj = JSONObject(NetUtil.httpGet("$base/forecast/days:lookup?$q&days=10&pageSize=10"))
+        val dObj = JSONObject(NetUtil.httpGet(base + "/forecast/days:lookup?" + q + "&days=10&pageSize=10"))
         val dArr = dObj.optJSONArray("forecastDays") ?: JSONArray()
         val days = mutableListOf<DayForecast>()
         for (i in 0 until dArr.length()) {
@@ -354,7 +357,7 @@ object WeatherRepository {
 
     suspend fun search(query: String): List<Place> {
         val q = URLEncoder.encode(query.trim(), "UTF-8")
-        val body = NetUtil.httpGet("https://" + GEO_HOST + "/v1/search?name=$q&count=8&language=en&format=json")
+        val body = NetUtil.httpGet(SCHEME + GEO_HOST + "/v1/search?name=" + q + "&count=8&language=en&format=json")
         val arr = JSONObject(body).optJSONArray("results") ?: return emptyList()
         val out = mutableListOf<Place>()
         for (i in 0 until arr.length()) {
