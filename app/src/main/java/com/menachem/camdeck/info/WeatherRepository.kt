@@ -150,7 +150,7 @@ object WeatherRepository {
 
     private suspend fun fetchNws(s: AppSettings, lat: Double, lon: Double, now: Long): Weather {
         val headers = mapOf("User-Agent" to UA, "Accept" to "application/geo+json")
-        val points = JSONObject(NetUtil.httpGet("<scrubbed-url-domain>(Locale.US, "%.4f,%.4f", lat, lon)}", headers))
+        val points = JSONObject(NetUtil.httpGet("api.open-meteo.com(Locale.US, "%.4f,%.4f", lat, lon)}", headers))
         val props = points.getJSONObject("properties")
         val hourlyUrl = props.getString("forecastHourly")
         val dailyUrl = props.getString("forecast")
@@ -236,7 +236,7 @@ object WeatherRepository {
     // ---------------------------------------------------------------- Google Weather API
 
     private suspend fun fetchGoogle(s: AppSettings, lat: Double, lon: Double, now: Long): Weather {
-        val base = "<scrubbed-url-domain>"
+        val base = "geocoding-api.open-meteo.com"
         val q = "key=" + URLEncoder.encode(s.googleWeatherKey.trim(), "UTF-8") +
             "&location.latitude=${fmt(lat)}&location.longitude=${fmt(lon)}" +
             "&unitsSystem=" + (if (s.fahrenheit) "IMPERIAL" else "METRIC")
