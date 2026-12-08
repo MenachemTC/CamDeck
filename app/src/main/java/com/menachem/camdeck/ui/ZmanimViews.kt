@@ -69,29 +69,50 @@ private data class ZRow(val label: String, val time: LocalDateTime)
 /** Hebrew day abbreviations, indexed by DayOfWeek.value (Monday = 1 ... Sunday = 7). */
 private val HE_DAYS = arrayOf("", "\u05D1\u05F3", "\u05D2\u05F3", "\u05D3\u05F3", "\u05D4\u05F3", "\u05D5\u05F3", "\u05E9\u05F4\u05E7", "\u05D0\u05F3")
 
+/** The field's key under its current name (older versions used "nextCandles" / "nextHavdalah"). */
+private fun ZField.ck(): String = DailyZmanim.canonicalKey(key)
+
 /**
- * The coming candle lighting and Shabbos / Yom Tov end, from the month's Hebcal data. Shown until
- * they pass, so all week you can see this Friday's times.
+ * Candle lighting and Shabbos / Yom Tov end from the month's Hebcal calendar: today's if there is
+ * one (kept for the rest of the day, dimmed once it passed), otherwise the coming one. Returned
+ * under the current keys ("candles", "shabbosEnds") and the old ones for any older caller.
  */
-internal fun weeklyTimes(all: Map<String, List<HolidayItem>>): Map<String, LocalDateTime> {
-    val now = LocalDateTime.now()
+internal fun weeklyTimes(all: Map<String, List<HolidayItem>>, now: LocalDateTime = LocalDateTime.now()): Map<String, LocalDateTime> {
     val ym = YearMonth.from(now)
     val items = all[ym.toString()].orEmpty() + all[ym.plusMonths(1).toString()].orEmpty()
+    val today = now.toLocalDate()
+    fun pick(category: String): LocalDateTime? {
+        val times = items.mapNotNull { h -> if (h.category == category) h.time else null }.sorted()
+        return times.firstOrNull { it.toLocalDate() == today } ?: times.firstOrNull { it.isAfter(now) }
+    }
     val out = mutableMapOf<String, LocalDateTime>()
-    items.mapNotNull { h -> h.time?.let { t -> if (h.category == "candles" && t.isAfter(now)) t else null } }
-        .minOrNull()?.let { out["nextCandles"] = it }
-    items.mapNotNull { h -> h.time?.let { t -> if (h.category == "havdalah" && t.isAfter(now)) t else null } }
-        .minOrNull()?.let { out["nextHavdalah"] = it }
+    pick("candles")?.let { out["candles"] = it; out["nextCandles"] = it }
+    pick("havdalah")?.let { out["shabbosEnds"] = it; out["nextHavdalah"] = it }
+    return out
+}
+
+/**
+ * The coming candle lighting / Shabbos end, all week. Prefers the zmanim source's own times from
+ * the 8-day preload (Chabad.org gives them), and falls back to Hebcal's calendar (which uses the
+ * "minutes before shkiah" setting) when the source doesn't have them.
+ */
+internal fun upcomingTimes(months: Map<String, List<HolidayItem>>, now: LocalDateTime = LocalDateTime.now()): Map<String, LocalDateTime> {
+    val hebcal = weeklyTimes(months, now)
+    val out = mutableMapOf<String, LocalDateTime>()
+    for (k in DailyZmanim.WEEKLY_KEYS) {
+        (DailyZmanim.upcoming(k, now) ?: hebcal[k])?.let { out[k] = it }
+    }
     return out
 }
 
 private fun zRows(s: AppSettings, day: DailyZmanim.Day?, spot: ZSpot, weekly: Map<String, LocalDateTime>): List<ZRow> {
     val hebrew = s.zNames == ZNames.HEBREW
     val today = LocalDate.now()
-    return s.zFields.filter { it.spot == spot }.mapNotNull { f ->
-        if (f.key in DailyZmanim.WEEKLY_KEYS) {
-            val t = weekly[f.key] ?: return@mapNotNull null
-            val base = f.label.ifBlank { DailyZmanim.label(f.key, hebrew) }
+    return s.zFields.filter { it.spot == spot }.distinctBy { it.ck() }.mapNotNull { f ->
+        val key = f.ck()
+        if (key in DailyZmanim.WEEKLY_KEYS) {
+            val t = weekly[key] ?: return@mapNotNull null
+            val base = f.label.ifBlank { DailyZmanim.label(key, hebrew) }
             // Say which day when it isn't today: "Candle lighting Fri".
             val dayTag = when {
                 t.toLocalDate() == today -> ""
@@ -100,8 +121,8 @@ private fun zRows(s: AppSettings, day: DailyZmanim.Day?, spot: ZSpot, weekly: Ma
             }
             return@mapNotNull ZRow(base + dayTag, t)
         }
-        val e = day?.entries?.firstOrNull { it.key == f.key } ?: return@mapNotNull null
-        ZRow(f.label.ifBlank { DailyZmanim.label(f.key, hebrew, e) }, e.time)
+        val e = day?.entries?.firstOrNull { it.key == key } ?: return@mapNotNull null
+        ZRow(f.label.ifBlank { DailyZmanim.label(key, hebrew, e) }, e.time)
     }
 }
 
@@ -233,7 +254,7 @@ private fun ZLine(s: AppSettings, spot: ZSpot, modifier: Modifier, twoLine: Bool
     val st by DailyZmanim.state.collectAsState()
     val months by HebcalMonth.data.collectAsState()
     val now = rememberNowMinute()
-    val weekly = remember(months, now) { weeklyTimes(months) }
+    val weekly = remember(st, months, now) { upcomingTimes(months, now) }
     val rows = zRows(s, st.day, spot, weekly)
     val next = rows.filter { it.time.isAfter(now) }.minByOrNull { it.time }
     val note = staleNote(st.day, st.error)
@@ -316,7 +337,7 @@ fun ZmanimSettings(s: AppSettings) {
     val scope = rememberCoroutineScope()
     val st by DailyZmanim.state.collectAsState()
     val months by HebcalMonth.data.collectAsState()
-    val weekly = remember(months) { weeklyTimes(months) }
+    val weekly = remember(st, months) { upcomingTimes(months) }
     var zipDraft by remember(s.zZip) { mutableStateOf(s.zZip) }
     var cityDraft by remember(s.zCityId) { mutableStateOf(s.zCityId) }
     var note by remember { mutableStateOf("") }
@@ -356,17 +377,24 @@ fun ZmanimSettings(s: AppSettings) {
                 scope.launch {
                     val ok = DailyZmanim.refresh(context, Prefs.current)
                     val d = DailyZmanim.state.value.day
-                    note = if (ok && d != null) "Loaded ${d.entries.size} times from ${d.source}${if (d.place.isNotBlank()) " for ${d.place}" else ""}."
-                    else "Failed: ${DailyZmanim.state.value.error}"
+                    note = if (ok && d != null) {
+                        "Loaded ${d.entries.size} times from ${d.source}${if (d.place.isNotBlank()) " for ${d.place}" else ""}. " +
+                            "${DailyZmanim.preloadedCount()} of the next ${DailyZmanim.AHEAD} days saved on the tablet."
+                    } else "Failed: ${DailyZmanim.state.value.error}"
                 }
             }) { Text("Save & load") }
             if (note.isNotBlank()) Text(note, color = Palette.TextDim, fontSize = 13.sp, modifier = Modifier.weight(1f))
         }
+        Hint(
+            "Today plus the next ${DailyZmanim.AHEAD} days are downloaded and kept on the tablet " +
+                "(${remember(st) { DailyZmanim.preloadedCount() }} of ${DailyZmanim.AHEAD} ready now). They're used for the coming " +
+                "candle lighting and Shabbos end, for the zmanim of a day in the big calendar, and if the internet is down at midnight."
+        )
         ChoiceRow(
             "Candle lighting, minutes before shkiah",
             listOf(18 to "18", 20 to "20", 22 to "22", 30 to "30", 40 to "40"), s.candleMinutes
         ) { v -> Prefs.update { it.copy(candleMinutes = v) } }
-        Hint("Used for the weekly candle-lighting time and the calendar. Chabad.org's own Friday time uses its own rule.")
+        Hint("Used when the zmanim source doesn't give candle lighting itself (Hebcal), and in the calendar. Chabad.org's time uses its own rule.")
     }
 
     SettingsCard {
@@ -419,11 +447,11 @@ fun ZmanimSettings(s: AppSettings) {
     SectionHeader("4. Which zmanim", "Tap where each one goes, or \"Off\". Arrows change the order.")
     SettingsCard {
         val day = st.day
-        val keys = (DailyZmanim.NAMES.keys + (day?.entries?.map { it.key } ?: emptyList()) + s.zFields.map { it.key }).distinct()
-        val chosen = s.zFields.map { it.key }
+        val chosen = s.zFields.map { it.ck() }.distinct()
+        val keys = (DailyZmanim.NAMES.keys + (day?.entries?.map { it.key } ?: emptyList()) + chosen).distinct()
         val ordered = chosen + keys.filter { it !in chosen }
         ordered.forEach { key ->
-            val f = s.zFields.firstOrNull { it.key == key }
+            val f = s.zFields.firstOrNull { it.ck() == key }
             val e = day?.entries?.firstOrNull { it.key == key }
             val idx = chosen.indexOf(key)
             val time = if (key in DailyZmanim.WEEKLY_KEYS) weekly[key] else e?.time
@@ -442,14 +470,14 @@ fun ZmanimSettings(s: AppSettings) {
                     if (idx >= 0) {
                         TextButton(enabled = idx > 0, onClick = {
                             Prefs.update { st2 ->
-                                val l = st2.zFields.toMutableList(); val i = l.indexOfFirst { it.key == key }
+                                val l = st2.zFields.toMutableList(); val i = l.indexOfFirst { it.ck() == key }
                                 if (i > 0) { val x = l.removeAt(i); l.add(i - 1, x) }
                                 st2.copy(zFields = l)
                             }
                         }) { Text("\u25B2") }
                         TextButton(enabled = idx < chosen.size - 1, onClick = {
                             Prefs.update { st2 ->
-                                val l = st2.zFields.toMutableList(); val i = l.indexOfFirst { it.key == key }
+                                val l = st2.zFields.toMutableList(); val i = l.indexOfFirst { it.ck() == key }
                                 if (i >= 0 && i < l.size - 1) { val x = l.removeAt(i); l.add(i + 1, x) }
                                 st2.copy(zFields = l)
                             }
@@ -468,11 +496,11 @@ fun ZmanimSettings(s: AppSettings) {
                                 .clickable {
                                     Prefs.update { st2 ->
                                         val l = st2.zFields.toMutableList()
-                                        val i = l.indexOfFirst { it.key == key }
+                                        val i = l.indexOfFirst { it.ck() == key }
                                         if (spot == ZSpot.OFF) {
                                             if (i >= 0) l.removeAt(i)
                                         } else if (i >= 0) {
-                                            l[i] = l[i].copy(spot = spot)
+                                            l[i] = l[i].copy(key = key, spot = spot)
                                         } else {
                                             l.add(ZField(key, spot))
                                         }

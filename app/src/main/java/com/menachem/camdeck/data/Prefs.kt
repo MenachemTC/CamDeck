@@ -20,17 +20,30 @@ object Prefs {
     }
 
     private fun load(): AppSettings {
-        val raw = sp.getString("settings", null) ?: return AppSettings()
-        return try { AppSettings.fromJson(JSONObject(raw)) } catch (_: Exception) { AppSettings() }
+        val raw = sp.getString("settings", null) ?: return migrate(AppSettings())
+        return try { migrate(AppSettings.fromJson(JSONObject(raw))) } catch (_: Exception) { migrate(AppSettings()) }
     }
 
     /** Changes settings. Also counts as activity, so an idle timer doesn't close a screen mid-edit. */
     @Synchronized
     fun update(transform: (AppSettings) -> AppSettings) {
-        val next = transform(_settings.value)
+        val next = migrate(transform(_settings.value))
         _settings.value = next
         AppState.touch()
         sp.edit().putString("settings", next.toJson().toString()).apply()
+    }
+
+    /**
+     * Older versions had separate "this week" zmanim ("nextCandles", "nextHavdalah") next to the
+     * Friday/Saturday-only ones. They are one zman each now ("candles", "shabbosEnds"), shown all
+     * week, so old choices are renamed and duplicates dropped (the first placement wins).
+     */
+    private val LEGACY_ZKEYS = mapOf("nextCandles" to "candles", "nextHavdalah" to "shabbosEnds")
+
+    private fun migrate(a: AppSettings): AppSettings {
+        if (a.zFields.none { it.key in LEGACY_ZKEYS }) return a
+        val fields = a.zFields.map { f -> LEGACY_ZKEYS[f.key]?.let { f.copy(key = it) } ?: f }.distinctBy { it.key }
+        return a.copy(zFields = fields)
     }
 
     fun getCache(key: String): String? = if (::sp.isInitialized) sp.getString("cache_$key", null) else null
