@@ -285,6 +285,7 @@ data class AppSettings(
     val visionProvider: VisionProvider = VisionProvider.OPENAI,
     val visionModel: String = "",                     // blank = the provider's default
     val visionKey: String = "",
+    val calScanIcon: Boolean = true,                  // small camera icon on the month calendar card
 
     val widgets: List<WidgetSlot> = emptyList(),
     val widgetsInteractive: Boolean = false,   // locked: widgets are display-only
@@ -330,6 +331,7 @@ data class AppSettings(
         o.put("customEvents", JSONArray().also { a -> customEvents.forEach { a.put(it.toJson()) } })
         o.put("eventsCalendarId", eventsCalendarId).put("eventsInClock", eventsInClock)
         o.put("visionProvider", visionProvider.name).put("visionModel", visionModel).put("visionKey", visionKey)
+        o.put("calScanIcon", calScanIcon)
         o.put("widgets", JSONArray().also { a ->
             widgets.forEach {
                 a.put(JSONObject().put("id", it.id).put("heightDp", it.heightDp).put("placement", it.placement.name))
@@ -430,6 +432,7 @@ data class AppSettings(
                 visionProvider = enumOr(o.optString("visionProvider"), d.visionProvider),
                 visionModel = o.optString("visionModel", d.visionModel),
                 visionKey = o.optString("visionKey", d.visionKey),
+                calScanIcon = o.optBoolean("calScanIcon", d.calScanIcon),
                 widgets = widgets,
                 widgetsInteractive = o.optBoolean("widgetsInteractive", d.widgetsInteractive),
                 pin = o.optString("pin", d.pin),

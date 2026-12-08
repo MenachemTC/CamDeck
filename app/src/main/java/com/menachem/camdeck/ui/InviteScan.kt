@@ -2,15 +2,24 @@
 
 package com.menachem.camdeck.ui
 
+import android.Manifest
 import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.view.Surface
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageCapture
+import androidx.camera.core.ImageCaptureException
+import androidx.camera.core.Preview
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -22,10 +31,14 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.OutlinedButton
@@ -33,6 +46,9 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -47,19 +63,23 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
-import androidx.core.content.FileProvider
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.LifecycleOwner
 import com.menachem.camdeck.AppState
 import com.menachem.camdeck.data.AppSettings
 import com.menachem.camdeck.data.Prefs
 import com.menachem.camdeck.data.VisionProvider
 import com.menachem.camdeck.info.InviteScanner
 import com.menachem.camdeck.kiosk.KioskHelper
+import com.menachem.camdeck.util.EventLog
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -129,31 +149,188 @@ fun InviteImageViewer(path: String, onDismiss: () -> Unit) {
     }
 }
 
+// ------------------------------------------------------------------ in-app camera
+
+/**
+ * Camera inside CamDeck (CameraX), front camera first, with a button to switch to the back one.
+ * Staying inside the app means kiosk pinning, auto-return and the idle timers are never disturbed.
+ *
+ * The front camera's preview is shown un-mirrored so the invitation's text reads normally while
+ * framing, and the saved photo is never mirrored (CameraX mirrors front-camera photos by default,
+ * which would turn Hebrew and English text backwards for the scanner).
+ */
+@Composable
+private fun InAppCamera(modifier: Modifier, onCaptured: (File) -> Unit, onFail: (String) -> Unit) {
+    val context = LocalContext.current
+    val owner = remember(context) { context.findActivity() as? LifecycleOwner }
+    var useFront by remember { mutableStateOf(true) }
+    var hasFront by remember { mutableStateOf(true) }
+    var hasBack by remember { mutableStateOf(true) }
+    var busy by remember { mutableStateOf(false) }
+    var ready by remember { mutableStateOf(false) }
+    val previewView = remember {
+        PreviewView(context).apply {
+            // TextureView-based: draws correctly inside a dialog window.
+            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+            scaleType = PreviewView.ScaleType.FIT_CENTER
+        }
+    }
+    val imageCapture = remember {
+        ImageCapture.Builder().setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY).build()
+    }
+
+    DisposableEffect(useFront, owner) {
+        var provider: ProcessCameraProvider? = null
+        ready = false
+        if (owner == null) {
+            onFail("The camera couldn't be started (no activity).")
+            return@DisposableEffect onDispose { }
+        }
+        val future = ProcessCameraProvider.getInstance(context)
+        future.addListener({
+            try {
+                val p = future.get()
+                provider = p
+                hasFront = try { p.hasCamera(CameraSelector.DEFAULT_FRONT_CAMERA) } catch (_: Exception) { false }
+                hasBack = try { p.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA) } catch (_: Exception) { false }
+                val front = when {
+                    useFront && hasFront -> true
+                    hasBack -> false
+                    hasFront -> true
+                    else -> {
+                        EventLog.log("Invite", "Camera: this tablet reports no camera")
+                        onFail("This tablet has no camera CamDeck can use. Use \u201CChoose photo\u201D instead.")
+                        return@addListener
+                    }
+                }
+                val preview = Preview.Builder().build().also { it.setSurfaceProvider(previewView.surfaceProvider) }
+                p.unbindAll()
+                p.bindToLifecycle(owner, if (front) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA, preview, imageCapture)
+                previewView.scaleX = if (front) -1f else 1f
+                ready = true
+                EventLog.log("Invite", "Camera opened: ${if (front) "front" else "back"}")
+            } catch (e: Exception) {
+                EventLog.log("Invite", "Camera failed to open: ${e.javaClass.simpleName}: ${e.message}")
+                onFail("The camera couldn't be started: ${e.message ?: e.javaClass.simpleName}")
+            }
+        }, ContextCompat.getMainExecutor(context))
+        onDispose {
+            try { provider?.unbindAll() } catch (_: Exception) {}
+        }
+    }
+
+    Box(modifier.clip(RoundedCornerShape(16.dp)).background(Color.Black)) {
+        AndroidView(factory = { previewView }, modifier = Modifier.fillMaxSize())
+        if (!ready) CircularProgressIndicator(color = Palette.Accent, modifier = Modifier.align(Alignment.Center))
+        Row(
+            Modifier.align(Alignment.BottomCenter).padding(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(28.dp)
+        ) {
+            if (hasFront && hasBack) {
+                Box(
+                    Modifier.size(52.dp).clip(CircleShape).background(Color(0x99000000)).clickable(enabled = !busy) { useFront = !useFront },
+                    contentAlignment = Alignment.Center
+                ) { Text("\uD83D\uDD04", fontSize = 24.sp) }
+            }
+            // Shutter
+            Box(
+                Modifier.size(72.dp).clip(CircleShape).background(if (ready && !busy) Color.White else Color(0x88FFFFFF))
+                    .border(4.dp, Color(0x55000000), CircleShape)
+                    .clickable(enabled = ready && !busy) {
+                        busy = true
+                        AppState.touch()
+                        val f = File(File(context.cacheDir, "capture").apply { mkdirs() }, "invite.jpg")
+                        f.delete()
+                        imageCapture.targetRotation = previewView.display?.rotation ?: Surface.ROTATION_0
+                        val meta = ImageCapture.Metadata().apply { isReversedHorizontal = false }
+                        val opts = ImageCapture.OutputFileOptions.Builder(f).setMetadata(meta).build()
+                        imageCapture.takePicture(opts, ContextCompat.getMainExecutor(context), object : ImageCapture.OnImageSavedCallback {
+                            override fun onImageSaved(output: ImageCapture.OutputFileResults) {
+                                EventLog.log("Invite", "Photo taken: ${f.length() / 1024} KB")
+                                busy = false
+                                onCaptured(f)
+                            }
+
+                            override fun onError(exception: ImageCaptureException) {
+                                busy = false
+                                EventLog.log("Invite", "Photo failed: ${exception.imageCaptureError} ${exception.message}")
+                                onFail("The photo couldn't be taken: ${exception.message ?: "camera error"}")
+                            }
+                        })
+                    },
+                contentAlignment = Alignment.Center
+            ) { if (busy) CircularProgressIndicator(color = Palette.Accent, modifier = Modifier.size(30.dp)) }
+            if (hasFront && hasBack) Spacer(Modifier.width(52.dp))
+        }
+    }
+}
+
+// ------------------------------------------------------------------ scan flow
+
 private sealed class ScanStage {
     data object Pick : ScanStage()
+    data object Camera : ScanStage()
     data class Working(val message: String) : ScanStage()
     data class Failed(val message: String) : ScanStage()
     data class Review(val result: InviteScanner.ScanResult) : ScanStage()
 }
 
+/** The steps of the last scan, as written to the Diagnostics log. */
+@Composable
+private fun ScanLogBox() {
+    val lines by InviteScanner.lastLog.collectAsState()
+    if (lines.isEmpty()) return
+    Column(
+        Modifier.fillMaxWidth().heightIn(max = 200.dp).clip(RoundedCornerShape(10.dp)).background(Palette.Card)
+            .verticalScroll(rememberScrollState()).padding(8.dp)
+    ) {
+        Text("What happened (also in Settings \u2192 Diagnostics):", color = Palette.TextDim, fontSize = 11.sp)
+        lines.forEach { Text(it, color = Palette.Text, fontSize = 11.sp, fontFamily = FontFamily.Monospace, lineHeight = 14.sp) }
+    }
+}
+
 /**
  * Snap or pick an invitation, read it, then open the filled-in event editor so the user can check
  * and fix everything before saving. Nothing is saved until "Save" in the editor.
+ * [startWithCamera] opens straight into the in-app camera (the calendar card's camera icon).
  */
 @Composable
-fun InviteScanDialog(day: LocalDate?, onDismiss: () -> Unit) {
+fun InviteScanDialog(day: LocalDate?, startWithCamera: Boolean = false, onDismiss: () -> Unit) {
     val context = LocalContext.current
     val activity = remember(context) { context.findActivity() }
     val scope = rememberCoroutineScope()
-    var stage by remember { mutableStateOf<ScanStage>(ScanStage.Pick) }
-    var captureUri by remember { mutableStateOf<Uri?>(null) }
     val settings = Prefs.current
     val hasKey = settings.visionKey.isNotBlank()
+    var stage by remember { mutableStateOf<ScanStage>(if (startWithCamera && hasKey) ScanStage.Camera else ScanStage.Pick) }
 
-    fun captureFile(): File = File(File(context.cacheDir, "capture").apply { mkdirs() }, "invite.jpg")
+    fun hasCameraPermission() =
+        ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+
+    val cameraPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        AppState.touch()
+        if (granted) {
+            stage = ScanStage.Camera
+        } else {
+            EventLog.log("Invite", "Camera permission denied")
+            stage = ScanStage.Failed("Camera access was not allowed. Allow it in Android Settings \u2192 Apps \u2192 CamDeck \u2192 Permissions, or use \u201CChoose photo\u201D.")
+        }
+    }
+
+    // The calendar icon opens straight into the camera: ask for permission first if needed.
+    LaunchedEffect(Unit) {
+        if (stage is ScanStage.Camera && !hasCameraPermission()) {
+            stage = ScanStage.Pick
+            cameraPermission.launch(Manifest.permission.CAMERA)
+        }
+    }
+
+    fun openCamera() {
+        if (hasCameraPermission()) stage = ScanStage.Camera else cameraPermission.launch(Manifest.permission.CAMERA)
+    }
 
     /**
-     * Leaving CamDeck for the camera or photo picker: pause auto-return and the idle timers (they
+     * Leaving CamDeck for the system photo picker: pause auto-return and the idle timers (they
      * would close this screen and lose the photo), and unpin if CamDeck is pinned in kiosk mode,
      * since a pinned app can't open another app. Coming back re-pins (MainActivity.onResume).
      */
@@ -170,7 +347,7 @@ fun InviteScanDialog(day: LocalDate?, onDismiss: () -> Unit) {
         AppState.touch()
     }
 
-    fun process(uri: Uri) {
+    fun process(uri: Uri, temp: File?) {
         stage = ScanStage.Working("Reading the invitation\u2026")
         scope.launch {
             stage = try {
@@ -178,19 +355,14 @@ fun InviteScanDialog(day: LocalDate?, onDismiss: () -> Unit) {
             } catch (e: Exception) {
                 ScanStage.Failed(e.message ?: "The scan failed.")
             } finally {
-                withContext(Dispatchers.IO) { captureFile().delete() }
+                if (temp != null) withContext(Dispatchers.IO) { temp.delete() }
             }
         }
     }
 
-    val takePicture = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
-        backInApp()
-        val u = captureUri
-        if (ok && u != null) process(u) else stage = ScanStage.Pick
-    }
     val pickImage = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         backInApp()
-        if (uri != null) process(uri)
+        if (uri != null) process(uri, null) else EventLog.log("Invite", "Photo picker closed without a photo")
     }
 
     val st = stage
@@ -217,24 +389,49 @@ fun InviteScanDialog(day: LocalDate?, onDismiss: () -> Unit) {
         Column(
             Modifier
                 .trackTouches()
-                .width(480.dp)
+                .width(if (st is ScanStage.Camera) 760.dp else 520.dp)
                 .clip(RoundedCornerShape(24.dp))
                 .background(Palette.Surface)
                 .border(1.dp, Palette.Stroke, RoundedCornerShape(24.dp))
-                .padding(20.dp),
+                .padding(18.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Text("Scan an invitation", color = Palette.Text, fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
             when (st) {
-                is ScanStage.Working -> Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                    CircularProgressIndicator(color = Palette.Accent, modifier = Modifier.size(32.dp))
-                    Column {
-                        Text(st.message, color = Palette.Text, fontSize = 16.sp)
-                        Text("Usually 5\u201320 seconds.", color = Palette.TextDim, fontSize = 13.sp)
+                is ScanStage.Camera -> {
+                    Text("Hold the card flat and fill the frame. Avoid glare.", color = Palette.TextDim, fontSize = 14.sp)
+                    InAppCamera(
+                        Modifier.fillMaxWidth().heightIn(min = 300.dp, max = 440.dp),
+                        onCaptured = { f -> process(Uri.fromFile(f), f) },
+                        onFail = { msg -> stage = ScanStage.Failed(msg) }
+                    )
+                    Row {
+                        TextButton(onClick = {
+                            leaveApp()
+                            try {
+                                pickImage.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                            } catch (_: ActivityNotFoundException) {
+                                backInApp()
+                                stage = ScanStage.Failed("No photo picker found on this tablet.")
+                            }
+                        }) { Text("\uD83D\uDDBC\uFE0F Choose a photo instead") }
+                        Spacer(Modifier.weight(1f))
+                        TextButton(onClick = onDismiss) { Text("Cancel") }
                     }
+                }
+                is ScanStage.Working -> {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                        CircularProgressIndicator(color = Palette.Accent, modifier = Modifier.size(32.dp))
+                        Column {
+                            Text(st.message, color = Palette.Text, fontSize = 16.sp)
+                            Text("Usually 5\u201320 seconds; some models take longer.", color = Palette.TextDim, fontSize = 13.sp)
+                        }
+                    }
+                    ScanLogBox()
                 }
                 is ScanStage.Failed -> {
                     Text(st.message, color = Palette.Bad, fontSize = 15.sp)
+                    ScanLogBox()
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         Button(onClick = { stage = ScanStage.Pick }) { Text("Try again") }
                         TextButton(onClick = onDismiss) { Text("Close") }
@@ -248,25 +445,12 @@ fun InviteScanDialog(day: LocalDate?, onDismiss: () -> Unit) {
                         )
                     } else {
                         Text(
-                            "Hebrew, English or both. Hold the card flat, fill the frame, and avoid glare. " +
-                                "You'll check everything before it's saved.",
+                            "Hebrew, English or both. You'll check everything before it's saved.",
                             color = Palette.TextDim, fontSize = 14.sp
                         )
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Button(enabled = hasKey, onClick = {
-                            val f = captureFile()
-                            f.delete()
-                            val u = FileProvider.getUriForFile(context, context.packageName + ".files", f)
-                            captureUri = u
-                            leaveApp()
-                            try {
-                                takePicture.launch(u)
-                            } catch (_: ActivityNotFoundException) {
-                                backInApp()
-                                stage = ScanStage.Failed("No camera app found. Use \u201CChoose photo\u201D instead.")
-                            }
-                        }) { Text("\uD83D\uDCF7  Take photo") }
+                        Button(enabled = hasKey, onClick = { openCamera() }) { Text("\uD83D\uDCF7  Take photo") }
                         OutlinedButton(enabled = hasKey, onClick = {
                             leaveApp()
                             try {
@@ -287,12 +471,18 @@ fun InviteScanDialog(day: LocalDate?, onDismiss: () -> Unit) {
     }
 }
 
+// ------------------------------------------------------------------ settings
+
 /** Settings -> Calendar & events: which vision service reads invitations, and its key. */
 @Composable
 fun InviteScannerSettings(s: AppSettings) {
+    val scope = rememberCoroutineScope()
     var keyDraft by remember { mutableStateOf("") }
     var modelDraft by remember(s.visionModel, s.visionProvider) { mutableStateOf(s.visionModel) }
     var scanning by remember { mutableStateOf(false) }
+    var checking by remember { mutableStateOf(false) }
+    var models by remember(s.visionProvider, s.visionKey) { mutableStateOf<List<String>?>(null) }
+    var checkError by remember(s.visionProvider, s.visionKey) { mutableStateOf<String?>(null) }
 
     SectionHeader("Invitation scanner", "Photograph a wedding, bar mitzvah or any invitation; CamDeck fills in the event and you check it before saving.")
     SettingsCard {
@@ -300,15 +490,6 @@ fun InviteScannerSettings(s: AppSettings) {
             if (v != s.visionProvider) Prefs.update { it.copy(visionProvider = v, visionModel = "", visionKey = "") }
         }
         Hint("Changing the service clears the saved key, since each service has its own.")
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            OutlinedTextField(
-                modelDraft, { modelDraft = it.trim(); AppState.touch() },
-                label = { Text("Model (empty = ${s.visionProvider.defaultModel})") }, singleLine = true, modifier = Modifier.weight(1f)
-            )
-            Spacer(Modifier.width(10.dp))
-            Button(onClick = { Prefs.update { it.copy(visionModel = modelDraft) } }, enabled = modelDraft != s.visionModel) { Text("Save") }
-        }
-        Hint("Model names change over time; if a scan says the model wasn't found, enter a current one from the provider's site.")
         Text(
             if (s.visionKey.isBlank()) "API key: not set" else "API key: saved",
             color = Palette.Text, fontSize = 15.sp, modifier = Modifier.padding(top = 4.dp)
@@ -326,10 +507,62 @@ fun InviteScannerSettings(s: AppSettings) {
                 TextButton(onClick = { Prefs.update { it.copy(visionKey = "") } }) { Text("Remove") }
             }
         }
+        ThinDivider()
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(
+                modelDraft, { modelDraft = it.trim(); AppState.touch() },
+                label = { Text("Model (empty = ${s.visionProvider.defaultModel})") }, singleLine = true, modifier = Modifier.weight(1f)
+            )
+            Spacer(Modifier.width(10.dp))
+            Button(onClick = { Prefs.update { it.copy(visionModel = modelDraft) } }, enabled = modelDraft != s.visionModel) { Text("Save") }
+        }
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            OutlinedButton(enabled = s.visionKey.isNotBlank() && !checking, onClick = {
+                checking = true
+                checkError = null
+                scope.launch {
+                    try {
+                        models = InviteScanner.listModels(Prefs.current)
+                    } catch (e: Exception) {
+                        checkError = e.message
+                        models = null
+                    }
+                    checking = false
+                }
+            }) { Text(if (checking) "Checking\u2026" else "Check key & list models") }
+            Text(
+                "Model in use: ${s.visionModel.ifBlank { s.visionProvider.defaultModel }}",
+                color = Palette.TextDim, fontSize = 13.sp, modifier = Modifier.weight(1f)
+            )
+        }
+        checkError?.let { Text(it, color = Palette.Bad, fontSize = 13.sp) }
+        models?.let { list ->
+            if (list.isEmpty()) Hint("The key works, but no suitable models were listed.")
+            else {
+                Hint("The key works. Tap a model to use it (\u201Cflash\u201D models are the fastest):")
+                FlowRowSimple(list.take(40).map { name ->
+                    @Composable {
+                        val sel = name == s.visionModel.ifBlank { s.visionProvider.defaultModel }
+                        Text(
+                            name, color = if (sel) Color(0xFF00131F) else Palette.Text, fontSize = 13.sp,
+                            modifier = Modifier.clip(RoundedCornerShape(50))
+                                .background(if (sel) Palette.Accent else Palette.CardHi)
+                                .clickable { Prefs.update { it.copy(visionModel = name) } }
+                                .padding(horizontal = 12.dp, vertical = 6.dp)
+                        )
+                    }
+                })
+            }
+        }
+        ThinDivider()
+        SwitchRow("Camera icon on the month calendar", "One tap opens the camera to scan an invitation.", s.calScanIcon) { v ->
+            Prefs.update { it.copy(calScanIcon = v) }
+        }
         Hint(
             "Privacy: the photo goes only to the service picked above, once per scan. The photo and the event stay in " +
                 "CamDeck's private storage on this tablet (plus the tablet-calendar backup of the event text). " +
-                "The key is never shown again, never written to the log, and left out of settings exports. Each scan is one paid request on your account."
+                "The key is never shown again, never written to the log, and left out of settings exports. Each scan is one paid request on your account. " +
+                "Every scan step is written to Settings \u2192 Diagnostics."
         )
         Button(onClick = { scanning = true }, enabled = s.visionKey.isNotBlank(), modifier = Modifier.padding(top = 4.dp)) {
             Text("\uD83D\uDCF7  Scan an invitation")

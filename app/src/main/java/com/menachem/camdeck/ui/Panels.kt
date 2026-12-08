@@ -582,7 +582,21 @@ fun MonthCalendarCard(s: AppSettings, compact: Boolean, modifier: Modifier) {
     val dateInClock = s.clockPlacement != ClockPlacement.OFF && s.layout == LayoutMode.SIDE_PANEL
     val slim = s.monthCompactHeader && dateInClock && shown == thisMonth
 
+    var scanning by remember { mutableStateOf(false) }
     if (detail) CalendarDetailDialog(s) { detail = false }
+    if (scanning) InviteScanDialog(today, startWithCamera = true) { scanning = false }
+    // Small camera icon: one tap opens the in-app camera to scan an invitation.
+    // With the title hidden it sits at the end of the weekday row, and every week row keeps an
+    // empty slot of the same width so the days stay lined up under their names.
+    val scanIcon = s.calScanIcon
+    val iconSlot = 26.dp
+    @Composable
+    fun ScanIcon() {
+        Box(
+            Modifier.size(iconSlot).clip(CircleShape).background(Palette.CardHi).clickable { scanning = true },
+            contentAlignment = Alignment.Center
+        ) { Text("\uD83D\uDCF7", fontSize = 13.sp) }
+    }
     PanelCard(modifier.clip(RoundedCornerShape(20.dp)).clickable { detail = true }, padding = if (compact) 8.dp else 12.dp) {
         if (!slim) Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
@@ -592,12 +606,14 @@ fun MonthCalendarCard(s: AppSettings, compact: Boolean, modifier: Modifier) {
                 )
                 Text(hebrewHeader, color = Palette.Accent, fontSize = 12.sp, maxLines = 1)
             }
+            if (scanIcon) ScanIcon()
             NavText("\u2039") { shown = shown.minusMonths(1) }
             if (shown != thisMonth) NavText("Today") { shown = thisMonth }
             NavText("\u203A") { shown = shown.plusMonths(1) }
         }
         if (!slim) Spacer(Modifier.height(4.dp))
-        Row(Modifier.fillMaxWidth()) {
+        val sideSlot = slim && scanIcon
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             val order = listOf(DayOfWeek.SUNDAY, DayOfWeek.MONDAY, DayOfWeek.TUESDAY, DayOfWeek.WEDNESDAY,
                 DayOfWeek.THURSDAY, DayOfWeek.FRIDAY, DayOfWeek.SATURDAY)
             order.forEach { dow ->
@@ -607,6 +623,7 @@ fun MonthCalendarCard(s: AppSettings, compact: Boolean, modifier: Modifier) {
                     fontSize = 11.sp, textAlign = TextAlign.Center, modifier = Modifier.weight(1f)
                 )
             }
+            if (sideSlot) ScanIcon()
         }
         Column(if (compact) Modifier.weight(1f) else Modifier) {
             cells.chunked(7).forEach { week ->
@@ -623,6 +640,7 @@ fun MonthCalendarCard(s: AppSettings, compact: Boolean, modifier: Modifier) {
                             modifier = Modifier.weight(1f).fillMaxHeight()
                         )
                     }
+                    if (sideSlot) Spacer(Modifier.width(iconSlot))
                 }
             }
         }
