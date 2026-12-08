@@ -64,6 +64,13 @@ enum class HebChange(val label: String) {
     MIDNIGHT("At midnight")
 }
 
+/** Where the weather comes from. */
+enum class WeatherSource(val label: String, val short: String) {
+    NWS("US National Weather Service \u2014 free, US only", "National Weather Service"),
+    GOOGLE("Google \u2014 needs an API key", "Google"),
+    OPEN_METEO("Open-Meteo \u2014 free, worldwide", "Open-Meteo"),
+}
+
 enum class Repeat(val label: String) { NONE("Once"), WEEKLY("Every week"), YEARLY("Every year") }
 
 /**
@@ -130,12 +137,15 @@ data class CameraConfig(
     val enabled: Boolean = true,
     val autoRtsp: Boolean = true,     // play rtsps:// links as rtsp:// (UniFi 7441 -> 7447)
     val decoder: DecoderMode = DecoderMode.AUTO,
+    val username: String = "",        // for cameras that ask for a login; added to the stream address
+    val password: String = "",
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("id", id).put("name", name).put("url", url).put("subUrl", subUrl)
         .put("engine", engine.name).put("tcp", tcp).put("latencyMs", latencyMs)
         .put("scale", scale.name).put("audio", audio).put("enabled", enabled)
         .put("autoRtsp", autoRtsp).put("decoder", decoder.name)
+        .put("username", username).put("password", password)
 
     companion object {
         fun fromJson(o: JSONObject): CameraConfig {
@@ -153,6 +163,8 @@ data class CameraConfig(
                 enabled = o.optBoolean("enabled", d.enabled),
                 autoRtsp = o.optBoolean("autoRtsp", d.autoRtsp),
                 decoder = enumOr(o.optString("decoder"), d.decoder),
+                username = o.optString("username", ""),
+                password = o.optString("password", ""),
             )
         }
     }
@@ -216,6 +228,8 @@ data class AppSettings(
     val weatherLat: Double? = 40.6782,
     val weatherLon: Double? = -73.9442,
     val fahrenheit: Boolean = true,
+    val weatherSource: WeatherSource = WeatherSource.NWS,
+    val googleWeatherKey: String = "",
 
     val monthPlacement: Placement = Placement.SIDE,
     val hebrewLetters: Boolean = true,   // Hebrew day numbers as letters
@@ -280,7 +294,7 @@ data class AppSettings(
         o.put("weatherPlacement", weatherPlacement.name).put("weatherPlace", weatherPlace)
         weatherLat?.let { o.put("weatherLat", it) }
         weatherLon?.let { o.put("weatherLon", it) }
-        o.put("fahrenheit", fahrenheit)
+        o.put("fahrenheit", fahrenheit).put("weatherSource", weatherSource.name).put("googleWeatherKey", googleWeatherKey)
         o.put("monthPlacement", monthPlacement.name).put("hebrewLetters", hebrewLetters)
         o.put("agendaPlacement", agendaPlacement.name)
         o.put("calendarIds", JSONArray().also { a -> calendarIds.forEach { a.put(it) } })
@@ -362,6 +376,8 @@ data class AppSettings(
                 weatherLat = if (o.has("weatherLat")) o.optDouble("weatherLat") else d.weatherLat,
                 weatherLon = if (o.has("weatherLon")) o.optDouble("weatherLon") else d.weatherLon,
                 fahrenheit = o.optBoolean("fahrenheit", d.fahrenheit),
+                weatherSource = enumOr(o.optString("weatherSource"), d.weatherSource),
+                googleWeatherKey = o.optString("googleWeatherKey", d.googleWeatherKey),
                 monthPlacement = enumOr(o.optString("monthPlacement"), d.monthPlacement),
                 hebrewLetters = o.optBoolean("hebrewLetters", d.hebrewLetters),
                 agendaPlacement = enumOr(o.optString("agendaPlacement"), d.agendaPlacement),
