@@ -59,6 +59,7 @@ import com.menachem.camdeck.info.EventStore
 import com.menachem.camdeck.info.HebcalMonth
 import com.menachem.camdeck.info.HebrewDate
 import com.menachem.camdeck.info.HolidayItem
+import com.menachem.camdeck.info.TorahBits
 import com.menachem.camdeck.info.Weather
 import com.menachem.camdeck.info.WeatherRepository
 import com.menachem.camdeck.util.EventLog
@@ -513,6 +514,8 @@ private fun DayDetails(
     }
     val allDay = events.filter { it.allDay }
     val timed = events.filter { !it.allDay }.sortedBy { it.begin }
+    var fact by remember { mutableStateOf(false) }
+    if (fact) TorahBitDialog(TorahBits.Kind.FACT, day, false) { fact = false }
 
     Column(
         modifier
@@ -543,6 +546,7 @@ private fun DayDetails(
                 Text(day.format(DateTimeFormatter.ofPattern("MMMM yyyy", Locale.getDefault())), color = Palette.Text, fontSize = 15.sp)
                 Text(hebDateText(day, s.hebrewDateHebrew), color = Palette.Accent, fontSize = 14.sp)
             }
+            TorahChip("\uD83D\uDCA1", { fact = true }, Modifier.padding(end = 6.dp))
             // Small toggle for this day's zmanim.
             Text(
                 (if (hebrewZ) "\u05D6\u05DE\u05E0\u05D9\u05DD" else "Zmanim") + if (showZ) " \u25B4" else " \u25BE",

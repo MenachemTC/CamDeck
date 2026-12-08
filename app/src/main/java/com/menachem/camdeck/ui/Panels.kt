@@ -71,6 +71,7 @@ import com.menachem.camdeck.info.EventStore
 import com.menachem.camdeck.info.HebcalMonth
 import com.menachem.camdeck.info.HebrewDate
 import com.menachem.camdeck.info.HolidayItem
+import com.menachem.camdeck.info.TorahBits
 import com.menachem.camdeck.info.Weather
 import com.menachem.camdeck.info.WeatherRepository
 import com.menachem.camdeck.kiosk.CrashGuard
@@ -286,6 +287,13 @@ fun ClockBar(s: AppSettings, updateReady: Boolean, setupIncomplete: Boolean, onO
     }
     val extras = remember(months, minute / 10, s.hebrewDateHebrew) { todayExtras(months, s.hebrewDateHebrew) }
     val events = remember(minute, s.customEvents, s.eventsInClock) { EventStore.clockItems(s) }
+    // Fact button: about the Hebrew date shown (tomorrow's once it has rolled over at shkiah /
+    // tzeis). Vort button: on the parsha, Fridays only.
+    var torah by remember { mutableStateOf<TorahBits.Kind?>(null) }
+    val today = LocalDate.now()
+    torah?.let { k ->
+        TorahBitDialog(k, if (rolled) today.plusDays(1) else today, rolled) { torah = null }
+    }
     Row(
         Modifier
             .fillMaxWidth()
@@ -315,6 +323,8 @@ fun ClockBar(s: AppSettings, updateReady: Boolean, setupIncomplete: Boolean, onO
             if (s.showHebrewDate) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(hebDate, color = Palette.Accent, fontSize = 15.sp, lineHeight = 18.sp, maxLines = 1)
+                    TorahChip("\uD83D\uDCA1", { torah = TorahBits.Kind.FACT }, Modifier.padding(start = 6.dp))
+                    if (isVortDay(today)) TorahChip("\uD83D\uDCDC Vort", { torah = TorahBits.Kind.VORT }, Modifier.padding(start = 4.dp))
                     if (s.clockShowParsha && extras.isNotBlank()) {
                         Text(
                             "  \u00B7  $extras", color = Palette.TextDim, fontSize = 13.sp, lineHeight = 18.sp,
