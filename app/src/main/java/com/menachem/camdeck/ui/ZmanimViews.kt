@@ -51,22 +51,56 @@ import com.menachem.camdeck.data.ZNames
 import com.menachem.camdeck.data.ZSource
 import com.menachem.camdeck.data.ZSpot
 import com.menachem.camdeck.info.DailyZmanim
+import com.menachem.camdeck.info.HebcalMonth
+import com.menachem.camdeck.info.HolidayItem
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.time.Duration
 import java.time.LocalDate
 import java.time.LocalDateTime
+import java.time.YearMonth
 import java.time.format.DateTimeFormatter
+import java.time.format.TextStyle
 import java.util.Locale
 import kotlin.math.roundToInt
 
 private data class ZRow(val label: String, val time: LocalDateTime)
 
-private fun zRows(s: AppSettings, day: DailyZmanim.Day?, spot: ZSpot): List<ZRow> {
-    if (day == null) return emptyList()
+/** Hebrew day abbreviations, indexed by DayOfWeek.value (Monday = 1 ... Sunday = 7). */
+private val HE_DAYS = arrayOf("", "\u05D1\u05F3", "\u05D2\u05F3", "\u05D3\u05F3", "\u05D4\u05F3", "\u05D5\u05F3", "\u05E9\u05F4\u05E7", "\u05D0\u05F3")
+
+/**
+ * The coming candle lighting and Shabbos / Yom Tov end, from the month's Hebcal data. Shown until
+ * they pass, so all week you can see this Friday's times.
+ */
+internal fun weeklyTimes(all: Map<String, List<HolidayItem>>): Map<String, LocalDateTime> {
+    val now = LocalDateTime.now()
+    val ym = YearMonth.from(now)
+    val items = all[ym.toString()].orEmpty() + all[ym.plusMonths(1).toString()].orEmpty()
+    val out = mutableMapOf<String, LocalDateTime>()
+    items.mapNotNull { h -> h.time?.let { t -> if (h.category == "candles" && t.isAfter(now)) t else null } }
+        .minOrNull()?.let { out["nextCandles"] = it }
+    items.mapNotNull { h -> h.time?.let { t -> if (h.category == "havdalah" && t.isAfter(now)) t else null } }
+        .minOrNull()?.let { out["nextHavdalah"] = it }
+    return out
+}
+
+private fun zRows(s: AppSettings, day: DailyZmanim.Day?, spot: ZSpot, weekly: Map<String, LocalDateTime>): List<ZRow> {
     val hebrew = s.zNames == ZNames.HEBREW
+    val today = LocalDate.now()
     return s.zFields.filter { it.spot == spot }.mapNotNull { f ->
-        val e = day.entries.firstOrNull { it.key == f.key } ?: return@mapNotNull null
+        if (f.key in DailyZmanim.WEEKLY_KEYS) {
+            val t = weekly[f.key] ?: return@mapNotNull null
+            val base = f.label.ifBlank { DailyZmanim.label(f.key, hebrew) }
+            // Say which day when it isn't today: "Candle lighting Fri".
+            val dayTag = when {
+                t.toLocalDate() == today -> ""
+                hebrew -> " " + HE_DAYS[t.dayOfWeek.value]
+                else -> " " + t.dayOfWeek.getDisplayName(TextStyle.SHORT, Locale.getDefault())
+            }
+            return@mapNotNull ZRow(base + dayTag, t)
+        }
+        val e = day?.entries?.firstOrNull { it.key == f.key } ?: return@mapNotNull null
         ZRow(f.label.ifBlank { DailyZmanim.label(f.key, hebrew, e) }, e.time)
     }
 }
@@ -197,8 +231,10 @@ private fun ZChip(r: ZRow, isNext: Boolean, past: Boolean, use24h: Boolean, now:
 @Composable
 private fun ZLine(s: AppSettings, spot: ZSpot, modifier: Modifier, twoLine: Boolean, size: Int, onVideo: Boolean, fill: Boolean) {
     val st by DailyZmanim.state.collectAsState()
+    val months by HebcalMonth.data.collectAsState()
     val now = rememberNowMinute()
-    val rows = zRows(s, st.day, spot)
+    val weekly = remember(months, now) { weeklyTimes(months) }
+    val rows = zRows(s, st.day, spot, weekly)
     val next = rows.filter { it.time.isAfter(now) }.minByOrNull { it.time }
     val note = staleNote(st.day, st.error)
     val dir = if (s.zNames == ZNames.HEBREW) LayoutDirection.Rtl else LayoutDirection.Ltr
@@ -279,18 +315,26 @@ fun ZmanimSettings(s: AppSettings) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val st by DailyZmanim.state.collectAsState()
+    val months by HebcalMonth.data.collectAsState()
+    val weekly = remember(months) { weeklyTimes(months) }
     var zipDraft by remember(s.zZip) { mutableStateOf(s.zZip) }
     var cityDraft by remember(s.zCityId) { mutableStateOf(s.zCityId) }
     var note by remember { mutableStateOf("") }
     val hebrew = s.zNames == ZNames.HEBREW
 
-    SectionHeader("Zmanim", "Free daily zmanim. No account or key needed.")
+    SectionHeader(
+        "Zmanim",
+        "Every zman on screen comes from here. Pick which ones you want, then where each one shows: " +
+            "next to the time, under the camera, or in a Zmanim card."
+    )
+
     SettingsCard {
+        Text("1. Where the times come from", color = Palette.Text, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
         ChoiceRow("Source", ZSource.entries.map { it to it.label }, s.zSource) { v -> Prefs.update { it.copy(zSource = v) } }
         Hint(
-            "Chabad.org: the times from the Chabad.org zmanim page, by US ZIP code (or a Chabad.org city ID). " +
-                "It isn't an official public API, so if it ever stops answering, CamDeck switches to Hebcal by itself and says so on screen.\n" +
-                "Hebcal: official free API, calculated for the weather location."
+            "Chabad.org: the same times as the Chabad.org zmanim page, for a US ZIP code. Not an official public " +
+                "service, so if it stops answering CamDeck uses Hebcal instead and says so on screen.\n" +
+                "Hebcal: official and free, calculated for the location set in Settings \u2192 Weather."
         )
         Row(verticalAlignment = Alignment.CenterVertically) {
             OutlinedTextField(
@@ -301,7 +345,7 @@ fun ZmanimSettings(s: AppSettings) {
             Spacer(Modifier.width(8.dp))
             OutlinedTextField(
                 cityDraft, { cityDraft = it.filter { c -> c.isDigit() }.take(9) },
-                label = { Text("or Chabad.org city ID") }, singleLine = true, modifier = Modifier.weight(1f),
+                label = { Text("or Chabad.org city ID (optional)") }, singleLine = true, modifier = Modifier.weight(1f),
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)
             )
         }
@@ -318,18 +362,35 @@ fun ZmanimSettings(s: AppSettings) {
             }) { Text("Save & load") }
             if (note.isNotBlank()) Text(note, color = Palette.TextDim, fontSize = 13.sp, modifier = Modifier.weight(1f))
         }
-        Hint("City ID: open a city on the Chabad.org zmanim page; the number after /locationid/ in the address is the ID. Leave it empty to use the ZIP.")
+        ChoiceRow(
+            "Candle lighting, minutes before shkiah",
+            listOf(18 to "18", 20 to "20", 22 to "22", 30 to "30", 40 to "40"), s.candleMinutes
+        ) { v -> Prefs.update { it.copy(candleMinutes = v) } }
+        Hint("Used for the weekly candle-lighting time and the calendar. Chabad.org's own Friday time uses its own rule.")
     }
+
     SettingsCard {
+        Text("2. How they look", color = Palette.Text, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
         ChoiceRow("Names", ZNames.entries.map { it to it.label }, s.zNames) { v -> Prefs.update { it.copy(zNames = v) } }
-        // Highlighted only when every chosen zman is in that one place; mixed = none highlighted.
+        SliderRow("Text size", s.zFeedTextSp, 11..26, 1, { "$it" }) { v -> Prefs.update { it.copy(zFeedTextSp = v) } }
+        SwitchRow("Dim times that passed; highlight the next one with a countdown", null, s.zDimPast) { v -> Prefs.update { it.copy(zDimPast = v) } }
+    }
+
+    SettingsCard {
+        Text("3. Where they show", color = Palette.Text, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+        Hint(
+            "\u2022 Next to the time: in the clock bar, beside the date. Takes no extra space.\n" +
+                "\u2022 Under the camera: one line on the bottom edge of the video.\n" +
+                "\u2022 Zmanim card: its own card, placed like the weather card.\n" +
+                "Each zman goes in one place only, so nothing is shown twice."
+        )
         val allIn: ZSpot? = s.zFields.map { it.spot }.distinct().singleOrNull()
         ChoiceRow(
-            "Put all chosen zmanim",
+            "Move all chosen zmanim to",
             listOf<Pair<ZSpot?, String>>(
                 ZSpot.CLOCK to "Next to the time",
                 ZSpot.UNDER_FEED to "Under the camera",
-                ZSpot.CARD to "In the Zmanim card",
+                ZSpot.CARD to "Zmanim card",
             ),
             allIn
         ) { v ->
@@ -341,35 +402,23 @@ fun ZmanimSettings(s: AppSettings) {
                 )
             }
         }
-        Hint("Next to the time: shown in the clock bar beside the date, label over time, spread across the free space. Make sure the clock is on (Settings \u2192 Display).")
-        SwitchRow(
-            "Draw \"under the camera\" zmanim over the bottom of the video",
-            "Takes no space at all. Off: a slim line below the video instead.",
-            s.zFeedOverlay
-        ) { v -> Prefs.update { it.copy(zFeedOverlay = v) } }
-        SliderRow("Zmanim text size", s.zFeedTextSp, 11..26, 1, { "$it" }) { v -> Prefs.update { it.copy(zFeedTextSp = v) } }
-        SwitchRow("Dim times that passed, highlight the next one with a countdown", null, s.zDimPast) { v -> Prefs.update { it.copy(zDimPast = v) } }
-        ChoiceRow("Zmanim card (for times set to \"Zmanim card\")", Placement.entries.map { it to it.label }, s.zPlacement) { v ->
-            Prefs.update { it.copy(zPlacement = v) }
+        if (s.zFields.any { it.spot == ZSpot.UNDER_FEED }) {
+            SwitchRow(
+                "Under the camera: draw over the bottom of the video",
+                "Off: a slim line below the video instead (uses a little space).",
+                s.zFeedOverlay
+            ) { v -> Prefs.update { it.copy(zFeedOverlay = v) } }
+        }
+        if (s.zFields.any { it.spot == ZSpot.CARD } || s.zPlacement != Placement.OFF) {
+            ChoiceRow("Zmanim card position", Placement.entries.map { it to it.label }, s.zPlacement) { v ->
+                Prefs.update { it.copy(zPlacement = v) }
+            }
         }
     }
 
-    SectionHeader("Other zmanim on screen", "Turn these off if the zmanim above already cover what you need.")
-    SettingsCard {
-        ChoiceRow("Shabbos & Yom Tov card (Hebcal candle lighting / havdalah)", Placement.entries.map { it to it.label }, s.zmanimPlacement) { v ->
-            Prefs.update { it.copy(zmanimPlacement = v) }
-        }
-        SwitchRow(
-            "Candle lighting & havdalah in the calendar's list",
-            "The list of upcoming days under the month calendar.",
-            s.monthListCandles
-        ) { v -> Prefs.update { it.copy(monthListCandles = v) } }
-    }
-
-    SectionHeader("Which zmanim, and where", "Use the arrows to change the order.")
+    SectionHeader("4. Which zmanim", "Tap where each one goes, or \"Off\". Arrows change the order.")
     SettingsCard {
         val day = st.day
-        // Every key we know of: the standard list first, then any extra opinions today's source returned.
         val keys = (DailyZmanim.NAMES.keys + (day?.entries?.map { it.key } ?: emptyList()) + s.zFields.map { it.key }).distinct()
         val chosen = s.zFields.map { it.key }
         val ordered = chosen + keys.filter { it !in chosen }
@@ -377,14 +426,18 @@ fun ZmanimSettings(s: AppSettings) {
             val f = s.zFields.firstOrNull { it.key == key }
             val e = day?.entries?.firstOrNull { it.key == key }
             val idx = chosen.indexOf(key)
+            val time = if (key in DailyZmanim.WEEKLY_KEYS) weekly[key] else e?.time
             Column(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Text(DailyZmanim.label(key, hebrew, e), color = Palette.Text, fontSize = 15.sp)
-                        Text(
-                            if (e != null) full(e.time, s.use24h) else "not in today's data",
-                            color = Palette.TextDim, fontSize = 12.sp
-                        )
+                        val desc = DailyZmanim.DESCRIPTIONS[key].orEmpty()
+                        val timeText = when {
+                            time == null -> "not in today's data"
+                            time.toLocalDate() != LocalDate.now() -> time.format(DateTimeFormatter.ofPattern("EEE ", Locale.getDefault())) + full(time, s.use24h)
+                            else -> full(time, s.use24h)
+                        }
+                        Text(listOf(timeText, desc).filter { it.isNotBlank() }.joinToString("  \u00B7  "), color = Palette.TextDim, fontSize = 12.sp)
                     }
                     if (idx >= 0) {
                         TextButton(enabled = idx > 0, onClick = {
@@ -403,11 +456,11 @@ fun ZmanimSettings(s: AppSettings) {
                         }) { Text("\u25BC") }
                     }
                 }
-                FlowRowSimple(ZSpot.entries.map { spot ->
+                FlowRowSimple(listOf(ZSpot.CLOCK, ZSpot.UNDER_FEED, ZSpot.CARD, ZSpot.OFF).map { spot ->
                     @Composable {
                         val sel = (f?.spot ?: ZSpot.OFF) == spot
                         Text(
-                            spot.label,
+                            if (spot == ZSpot.OFF) "Off" else spot.label,
                             color = if (sel) Color(0xFF00131F) else Palette.Text, fontSize = 13.sp,
                             modifier = Modifier
                                 .clip(RoundedCornerShape(50))
