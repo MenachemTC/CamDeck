@@ -145,11 +145,22 @@ private fun rememberNowMinute(): LocalDateTime {
     return now
 }
 
-/** "⚠ Dec 6 — not updated" style note, or "" when the data is today's. */
-private fun staleNote(day: DailyZmanim.Day?, error: String): String {
+/**
+ * A warning shown in front of the zmanim, or "" when all is well:
+ *  - "⚠ Dec 6 — not updated" when the data isn't today's;
+ *  - "⚠ via Hebcal" when today's times came from the other source because the chosen one failed.
+ *    The two sources don't use the same definitions for every zman (Chabad.org's nightfall is
+ *    noticeably earlier than Hebcal's 8.5° tzeis, for example), so a silent switch would move
+ *    times without anyone knowing why.
+ */
+private fun staleNote(day: DailyZmanim.Day?, error: String, s: AppSettings): String {
     if (day == null) return if (error.isNotBlank()) "\u26A0 Zmanim unavailable: $error" else ""
     if (day.date != LocalDate.now()) {
         return "\u26A0 " + day.date.format(DateTimeFormatter.ofPattern("EEE MMM d", Locale.US)) + " \u2014 not updated"
+    }
+    val chosen = if (s.zSource == ZSource.CHABAD) "Chabad" else "Hebcal"
+    if (day.source.isNotBlank() && !day.source.startsWith(chosen)) {
+        return "\u26A0 via " + day.source.substringBefore(" (")
     }
     return ""
 }
@@ -257,7 +268,7 @@ private fun ZLine(s: AppSettings, spot: ZSpot, modifier: Modifier, twoLine: Bool
     val weekly = remember(st, months, now) { upcomingTimes(months, now) }
     val rows = zRows(s, st.day, spot, weekly)
     val next = rows.filter { it.time.isAfter(now) }.minByOrNull { it.time }
-    val note = staleNote(st.day, st.error)
+    val note = staleNote(st.day, st.error, s)
     val dir = if (s.zNames == ZNames.HEBREW) LayoutDirection.Rtl else LayoutDirection.Ltr
     CompositionLocalProvider(LocalLayoutDirection provides dir) {
         if (rows.isEmpty()) {
