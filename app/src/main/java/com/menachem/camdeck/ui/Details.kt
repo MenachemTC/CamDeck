@@ -8,6 +8,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
@@ -308,8 +309,13 @@ fun CalendarDetailDialog(s: AppSettings, onDismiss: () -> Unit) {
                         )
                     }
                 }
+                // Weeks stretch to fill the space but never get shorter than 76 dp; then they scroll.
+                val weeks = cells.size / 7
+                BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+                  val rowH = maxOf(76.dp, maxHeight / weeks)
+                  Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
                 cells.chunked(7).forEach { week ->
-                    Row(Modifier.weight(1f).fillMaxWidth()) {
+                    Row(Modifier.height(rowH).fillMaxWidth()) {
                         week.forEachIndexed { col, cell ->
                             Box(Modifier.weight(1f).fillMaxHeight().padding(2.dp)) {
                                 if (cell != null) BigDayCell(
@@ -319,6 +325,8 @@ fun CalendarDetailDialog(s: AppSettings, onDismiss: () -> Unit) {
                             }
                         }
                     }
+                }
+                  }
                 }
             }
             DayDetails(

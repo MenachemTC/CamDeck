@@ -41,6 +41,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -480,16 +482,39 @@ fun InviteScannerSettings(s: AppSettings) {
     var keyDraft by remember { mutableStateOf("") }
     var modelDraft by remember(s.visionModel, s.visionProvider) { mutableStateOf(s.visionModel) }
     var scanning by remember { mutableStateOf(false) }
-    var checking by remember { mutableStateOf(false) }
-    var models by remember(s.visionProvider, s.visionKey) { mutableStateOf<List<String>?>(null) }
-    var checkError by remember(s.visionProvider, s.visionKey) { mutableStateOf<String?>(null) }
+    var loading by remember { mutableStateOf(false) }
+    var menuOpen by remember { mutableStateOf(false) }
+    var models by remember(s.visionProvider, s.visionKey) { mutableStateOf<List<InviteScanner.ModelInfo>?>(null) }
+    var loadError by remember(s.visionProvider, s.visionKey) { mutableStateOf<String?>(null) }
+    val inUse = s.visionModel.ifBlank { s.visionProvider.defaultModel }
+    val canList = s.visionKey.isNotBlank() || s.visionProvider == VisionProvider.OPENROUTER
+
+    fun load() {
+        loading = true
+        loadError = null
+        scope.launch {
+            try {
+                models = InviteScanner.listModels(Prefs.current)
+            } catch (e: Exception) {
+                loadError = e.message
+                models = null
+            }
+            loading = false
+        }
+    }
+    // Load the list by itself (OpenRouter's list is public, so it loads even before a key is set).
+    LaunchedEffect(s.visionProvider, s.visionKey) { if (canList) load() }
 
     SectionHeader("Invitation scanner", "Photograph a wedding, bar mitzvah or any invitation; CamDeck fills in the event and you check it before saving.")
     SettingsCard {
         ChoiceRow("Service", VisionProvider.entries.map { it to it.label }, s.visionProvider) { v ->
             if (v != s.visionProvider) Prefs.update { it.copy(visionProvider = v, visionModel = "", visionKey = "") }
         }
-        Hint("Changing the service clears the saved key, since each service has its own.")
+        Hint(
+            if (s.visionProvider == VisionProvider.OPENROUTER)
+                "OpenRouter: one key for hundreds of models, including free ones. Free models cost nothing but are shared, so they're sometimes busy or slower; a paid model is more reliable. Get a key at openrouter.ai \u2192 Keys."
+            else "Changing the service clears the saved key, since each service has its own."
+        )
         Text(
             if (s.visionKey.isBlank()) "API key: not set" else "API key: saved",
             color = Palette.Text, fontSize = 15.sp, modifier = Modifier.padding(top = 4.dp)
@@ -508,60 +533,91 @@ fun InviteScannerSettings(s: AppSettings) {
             }
         }
         ThinDivider()
+
+        // ---- model dropdown
+        Text("Model", color = Palette.Text, fontSize = 15.sp, modifier = Modifier.padding(top = 4.dp))
+        val list = models
+        val current = list?.firstOrNull { it.id == inUse }
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Box(Modifier.weight(1f)) {
+                OutlinedButton(onClick = { if (!list.isNullOrEmpty()) menuOpen = true else if (canList) load() }, modifier = Modifier.fillMaxWidth()) {
+                    Column(Modifier.weight(1f)) {
+                        Text(current?.name ?: inUse, color = Palette.Text, fontSize = 14.sp, maxLines = 1)
+                        Text(
+                            when {
+                                loading -> "Loading the list\u2026"
+                                current != null -> (if (current.recommended) "\u2605 Recommended \u00B7 " else "") + current.detail.ifBlank { current.id }
+                                list != null -> "Not in this list \u00B7 $inUse"
+                                else -> "Tap to load the list"
+                            },
+                            color = if (current?.free == true) Palette.Good else Palette.TextDim, fontSize = 11.sp, maxLines = 1
+                        )
+                    }
+                    Text(" \u25BE", color = Palette.TextDim)
+                }
+                DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }, modifier = Modifier.heightIn(max = 460.dp)) {
+                    var shownPaidHeader = false
+                    list?.forEachIndexed { i, m ->
+                        if (i == 0 && m.free) Text("  FREE", color = Palette.Good, fontSize = 12.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(8.dp))
+                        if (!m.free && !shownPaidHeader && list.any { it.free }) {
+                            shownPaidHeader = true
+                            Text("  PAID", color = Palette.TextDim, fontSize = 12.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(8.dp))
+                        }
+                        DropdownMenuItem(
+                            text = {
+                                Column {
+                                    Text(
+                                        (if (m.recommended) "\u2605 " else "") + m.name + if (m.id == inUse) "  \u2713" else "",
+                                        color = if (m.recommended) Palette.Accent else Palette.Text, fontSize = 14.sp,
+                                        fontWeight = if (m.recommended || m.id == inUse) FontWeight.SemiBold else FontWeight.Normal
+                                    )
+                                    Text(
+                                        (if (m.recommended) "Recommended \u00B7 " else "") + listOf(m.detail, if (m.name != m.id) m.id else "").filter { it.isNotBlank() }.joinToString(" \u00B7 "),
+                                        color = if (m.free) Palette.Good else Palette.TextDim, fontSize = 11.sp
+                                    )
+                                }
+                            },
+                            onClick = {
+                                menuOpen = false
+                                Prefs.update { it.copy(visionModel = m.id) }
+                            }
+                        )
+                    }
+                }
+            }
+            OutlinedButton(enabled = canList && !loading, onClick = { load() }) { Text(if (loading) "\u2026" else "Refresh") }
+        }
+        list?.firstOrNull { it.recommended }?.let { rec ->
+            if (rec.id != inUse) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Recommended: ${rec.name}", color = Palette.Accent, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                    TextButton(onClick = { Prefs.update { it.copy(visionModel = rec.id) } }) { Text("Use it") }
+                }
+            }
+        }
+        if (list != null) Hint("${list.size} model(s) that can read photos" + (list.count { it.free }.let { if (it > 0) ", $it free (listed first)" else "" }) + ". \u2605 = recommended, picked by a simple rule; free models change often.")
+        loadError?.let { Text(it, color = Palette.Bad, fontSize = 13.sp) }
         Row(verticalAlignment = Alignment.CenterVertically) {
             OutlinedTextField(
                 modelDraft, { modelDraft = it.trim(); AppState.touch() },
-                label = { Text("Model (empty = ${s.visionProvider.defaultModel})") }, singleLine = true, modifier = Modifier.weight(1f)
+                label = { Text("Or type a model name") }, singleLine = true, modifier = Modifier.weight(1f)
             )
             Spacer(Modifier.width(10.dp))
             Button(onClick = { Prefs.update { it.copy(visionModel = modelDraft) } }, enabled = modelDraft != s.visionModel) { Text("Save") }
         }
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            OutlinedButton(enabled = s.visionKey.isNotBlank() && !checking, onClick = {
-                checking = true
-                checkError = null
-                scope.launch {
-                    try {
-                        models = InviteScanner.listModels(Prefs.current)
-                    } catch (e: Exception) {
-                        checkError = e.message
-                        models = null
-                    }
-                    checking = false
-                }
-            }) { Text(if (checking) "Checking\u2026" else "Check key & list models") }
-            Text(
-                "Model in use: ${s.visionModel.ifBlank { s.visionProvider.defaultModel }}",
-                color = Palette.TextDim, fontSize = 13.sp, modifier = Modifier.weight(1f)
-            )
-        }
-        checkError?.let { Text(it, color = Palette.Bad, fontSize = 13.sp) }
-        models?.let { list ->
-            if (list.isEmpty()) Hint("The key works, but no suitable models were listed.")
-            else {
-                Hint("The key works. Tap a model to use it (\u201Cflash\u201D models are the fastest):")
-                FlowRowSimple(list.take(40).map { name ->
-                    @Composable {
-                        val sel = name == s.visionModel.ifBlank { s.visionProvider.defaultModel }
-                        Text(
-                            name, color = if (sel) Color(0xFF00131F) else Palette.Text, fontSize = 13.sp,
-                            modifier = Modifier.clip(RoundedCornerShape(50))
-                                .background(if (sel) Palette.Accent else Palette.CardHi)
-                                .clickable { Prefs.update { it.copy(visionModel = name) } }
-                                .padding(horizontal = 12.dp, vertical = 6.dp)
-                        )
-                    }
-                })
-            }
-        }
         ThinDivider()
+        SwitchRow(
+            "Titles: last name first",
+            "\u05D7\u05EA\u05D5\u05E0\u05D4: \u05DB\u05D4\u05DF \u05DE\u05E9\u05D4 & \u05DC\u05D5\u05D9 \u05E9\u05E8\u05D4 / Wedding: Cohen Moshe & Levi Sarah. Off: the title as the scanner wrote it.",
+            s.inviteLastFirst
+        ) { v -> Prefs.update { it.copy(inviteLastFirst = v) } }
         SwitchRow("Camera icon on the month calendar", "One tap opens the camera to scan an invitation.", s.calScanIcon) { v ->
             Prefs.update { it.copy(calScanIcon = v) }
         }
         Hint(
             "Privacy: the photo goes only to the service picked above, once per scan. The photo and the event stay in " +
                 "CamDeck's private storage on this tablet (plus the tablet-calendar backup of the event text). " +
-                "The key is never shown again, never written to the log, and left out of settings exports. Each scan is one paid request on your account. " +
+                "The key is never shown again, never written to the log, and left out of settings exports. " +
                 "Every scan step is written to Settings \u2192 Diagnostics."
         )
         Button(onClick = { scanning = true }, enabled = s.visionKey.isNotBlank(), modifier = Modifier.padding(top = 4.dp)) {
