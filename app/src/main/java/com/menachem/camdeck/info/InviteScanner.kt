@@ -1,0 +1,465 @@
+package com.menachem.camdeck.info
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.net.Uri
+import android.util.Base64
+import androidx.exifinterface.media.ExifInterface
+import com.menachem.camdeck.data.AppSettings
+import com.menachem.camdeck.data.CustomEvent
+import com.menachem.camdeck.data.HebChange
+import com.menachem.camdeck.data.Prefs
+import com.menachem.camdeck.data.VisionProvider
+import com.menachem.camdeck.util.EventLog
+import com.menachem.camdeck.util.NetUtil
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.time.DayOfWeek
+import java.time.LocalDate
+import java.time.LocalTime
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.time.format.TextStyle
+import java.util.Locale
+import java.util.TimeZone
+import java.util.UUID
+import kotlin.math.max
+
+/**
+ * Snap-an-invitation: photo -> vision model -> checked, editable event.
+ *
+ *  - Nothing is saved automatically. [scan] returns a draft; the UI opens it in the event editor
+ *    with a list of things to check, and only "Save" stores it.
+ *  - The model only copies text. Hebrew dates are converted here with ICU (the same calendar code
+ *    as the clock and month grid), including the evening rule: a Hebrew date begins at night.
+ *  - Blurry, glared or cut-off fields come back as null, never guessed.
+ *  - The photo is turned upright (EXIF), shrunk, and kept in the app's private files next to the
+ *    event, so it survives even if the gallery copy is deleted. The only thing sent anywhere is the
+ *    one request to the vision provider the user picked.
+ *  - The API key is only put in a request header and is scrubbed from any error text or log line.
+ */
+object InviteScanner {
+
+    data class ScanResult(val draft: CustomEvent, val review: List<String>)
+
+    class ScanException(message: String) : Exception(message)
+
+    private const val STORE_MAX = 2048    // kept on the tablet (fine print stays readable)
+    private const val SEND_MAX = 1600     // sent to the model
+    private const val JPEG_Q = 85
+
+    fun imageDir(context: Context): File = File(context.filesDir, "invites").apply { mkdirs() }
+
+    // ------------------------------------------------------------ entry point
+
+    suspend fun scan(context: Context, uri: Uri, s: AppSettings, defaultDay: LocalDate?): ScanResult {
+        val key = s.visionKey.trim()
+        if (key.isEmpty()) throw ScanException("No API key set. Add one in Settings \u2192 Calendar & events \u2192 Invitation scanner.")
+        withContext(Dispatchers.IO) { cleanupOrphans(context) }
+        val id = UUID.randomUUID().toString()
+        val (stored, sendBytes) = withContext(Dispatchers.IO) { prepareImage(context, uri, id) }
+        try {
+            val text = try {
+                callModel(s, key, sendBytes)
+            } catch (e: Exception) {
+                throw ScanException(scrub("Couldn't reach ${s.visionProvider.label}: ${e.message ?: e.javaClass.simpleName}", key))
+            }
+            val json = extractJson(text) ?: throw ScanException("The scanner's answer couldn't be read. Try again, or enter the event by hand.")
+            val result = resolve(json, s, defaultDay, id, stored)
+            EventLog.log("Invite", "Scanned with ${s.visionProvider.label}: ${result.review.size} item(s) to check")
+            return result
+        } catch (e: Exception) {
+            stored.delete()
+            val msg = scrub(e.message ?: e.javaClass.simpleName, key)
+            EventLog.log("Invite", "Scan failed: $msg")
+            throw if (e is ScanException) ScanException(msg) else ScanException(msg)
+        }
+    }
+
+    private fun scrub(text: String, key: String): String = if (key.length >= 6) text.replace(key, "***") else text
+
+    // ------------------------------------------------------------ image
+
+    /**
+     * Reads the photo once (the picker's permission can be short-lived), turns it upright from
+     * EXIF (rotations and mirror flips), stores a 2048 px copy in app-private storage and returns
+     * a 1600 px JPEG for the model. Works for camera JPEGs and gallery HEIC/PNG/WebP.
+     */
+    private fun prepareImage(context: Context, uri: Uri, id: String): Pair<File, ByteArray> {
+        val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: throw ScanException("The photo couldn't be opened.")
+        if (bytes.isEmpty()) throw ScanException("The photo is empty.")
+
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) throw ScanException("This file isn't a picture CamDeck can read.")
+        var sample = 1
+        while (max(bounds.outWidth, bounds.outHeight) / (sample * 2) >= STORE_MAX) sample *= 2
+        val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample })
+            ?: throw ScanException("This file isn't a picture CamDeck can read.")
+
+        val orientation = try {
+            ExifInterface(bytes.inputStream()).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+        } catch (_: Exception) {
+            ExifInterface.ORIENTATION_NORMAL
+        }
+        val upright = applyOrientation(decoded, orientation)
+
+        val big = scaleDown(upright, STORE_MAX)
+        val file = File(imageDir(context), "$id.jpg")
+        FileOutputStream(file).use { big.compress(Bitmap.CompressFormat.JPEG, JPEG_Q, it) }
+        val small = scaleDown(big, SEND_MAX)
+        val out = ByteArrayOutputStream()
+        small.compress(Bitmap.CompressFormat.JPEG, JPEG_Q, out)
+
+        if (small !== big) small.recycle()
+        if (big !== upright) big.recycle()
+        if (upright !== decoded) upright.recycle()
+        decoded.recycle()
+        return file to out.toByteArray()
+    }
+
+    private fun applyOrientation(b: Bitmap, o: Int): Bitmap {
+        val m = Matrix()
+        when (o) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> m.postRotate(90f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> m.postRotate(180f)
+            ExifInterface.ORIENTATION_ROTATE_270 -> m.postRotate(270f)
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> m.preScale(-1f, 1f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> m.preScale(1f, -1f)
+            ExifInterface.ORIENTATION_TRANSPOSE -> { m.postRotate(90f); m.preScale(-1f, 1f) }
+            ExifInterface.ORIENTATION_TRANSVERSE -> { m.postRotate(270f); m.preScale(-1f, 1f) }
+            else -> return b
+        }
+        return Bitmap.createBitmap(b, 0, 0, b.width, b.height, m, true)
+    }
+
+    private fun scaleDown(b: Bitmap, maxSide: Int): Bitmap {
+        val longest = max(b.width, b.height)
+        if (longest <= maxSide) return b
+        val f = maxSide.toFloat() / longest
+        return Bitmap.createScaledBitmap(b, (b.width * f).toInt().coerceAtLeast(1), (b.height * f).toInt().coerceAtLeast(1), true)
+    }
+
+    /** Deletes stored invitation photos that no event uses any more (older than an hour). */
+    fun cleanupOrphans(context: Context) {
+        try {
+            val used = Prefs.current.customEvents.map { it.imagePath }.filter { it.isNotBlank() }.toSet()
+            val cutoff = System.currentTimeMillis() - 3600_000L
+            imageDir(context).listFiles()?.forEach { f ->
+                if (f.absolutePath !in used && f.lastModified() < cutoff) f.delete()
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    // ------------------------------------------------------------ model call
+
+    private fun systemPrompt(): String = """
+You read photographed or scanned event invitations (weddings, bar/bat mitzvahs, brissim, sheva brachos, parties, shiurim, meetings) and copy their details into JSON. Invitations are often in Hebrew, English, or both, sometimes in decorative or handwritten fonts.
+
+Strict rules:
+- Copy text exactly as printed. Do not translate, transliterate, summarize or correct names. Keep Hebrew punctuation exactly, including gershayim (״) and geresh (׳). If the card uses ASCII quote marks as gershayim, escape them in JSON as \".
+- Never guess. If a field is blurry, covered by glare, cut off, or not on the card, use null. Never invent an address, phone number, time or date.
+- Do NOT convert Hebrew dates to Gregorian dates. Copy the Hebrew date into hebrew_date_raw exactly as printed (including words like ליל, אור ל, מוצאי, יום, the year letters, לפ״ק). The app converts it itself.
+- Only fill civil_date if a Gregorian (civil) date is actually printed. If the year is not printed, set civil_year_printed to false and pick the next occurrence on or after TODAY.
+- Times are 24-hour HH:MM. If AM/PM isn't printed, choose what is normal for this kind of event (an evening wedding at 7:30 is 19:30) and add "start_time" to uncertain_fields.
+- If there are several times (for example קבלת פנים / reception, חופה / ceremony, doors open, main event, dancing), list every one in schedule. start_time is when guests are expected to arrive (usually the first time listed for guests, such as קבלת פנים). end_time only if an end is printed.
+- List the names of any fields you are unsure of in uncertain_fields.
+
+Return ONLY one JSON object, no markdown, with exactly these keys:
+title: string or null (short title in the card's own language, e.g. חתונת משה ושרה or Bar Mitzvah of David)
+event_type: string or null (wedding, bar_mitzvah, bat_mitzvah, bris, sheva_brachos, engagement, party, meeting, other)
+hebrew_date_raw: string or null
+civil_date_raw: string or null (Gregorian date text as printed)
+civil_date: "YYYY-MM-DD" or null
+civil_year_printed: boolean
+weekday_raw: string or null (as printed, e.g. יום ג׳, מוצאי שבת קודש, Tuesday)
+weekday: 1-7 or null (1 = Sunday ... 7 = Saturday, only if printed)
+evening_marker: boolean (true if the card says ליל / אור ל / מוצאי / evening of / eve of)
+start_time: "HH:MM" or null
+end_time: "HH:MM" or null
+schedule: array of objects with label (string), time ("HH:MM" or null), raw (string)
+venue: string or null (hall, shul or home name as printed)
+address: string or null (street address as printed)
+hosts: string or null (inviting families or parents as printed)
+phone: string or null
+notes: string or null (other useful lines such as RSVP, dress code, parking, transport, as printed)
+uncertain_fields: array of strings
+legible: boolean (false if most of the card can't be read)
+""".trimIndent()
+
+    private fun userPrompt(s: AppSettings): String {
+        val today = LocalDate.now()
+        val tz = TimeZone.getDefault().id
+        return "TODAY is $today (${today.dayOfWeek.getDisplayName(TextStyle.FULL, Locale.US)}). " +
+            "Time zone: $tz. The user lives in ${s.weatherPlace.ifBlank { "an unknown place" }}. " +
+            "Read the invitation in this image and return the JSON object."
+    }
+
+    // Hosts built from parts: the upload path rewrites literal web addresses in source files.
+    private const val SCHEME = "https://"
+    private val OPENAI_HOST = listOf("api", "openai", "com").joinToString(".")
+    private val GEMINI_HOST = listOf("generativelanguage", "googleapis", "com").joinToString(".")
+    private val ANTHROPIC_HOST = listOf("api", "anthropic", "com").joinToString(".")
+
+    private suspend fun callModel(s: AppSettings, key: String, jpeg: ByteArray): String {
+        val b64 = Base64.encodeToString(jpeg, Base64.NO_WRAP)
+        val model = s.visionModel.trim().ifBlank { s.visionProvider.defaultModel }
+        return when (s.visionProvider) {
+            VisionProvider.OPENAI -> {
+                val body = JSONObject()
+                    .put("model", model)
+                    .put("temperature", 0)
+                    .put("response_format", JSONObject().put("type", "json_object"))
+                    .put("messages", JSONArray()
+                        .put(JSONObject().put("role", "system").put("content", systemPrompt()))
+                        .put(JSONObject().put("role", "user").put("content", JSONArray()
+                            .put(JSONObject().put("type", "text").put("text", userPrompt(s)))
+                            .put(JSONObject().put("type", "image_url").put("image_url",
+                                JSONObject().put("url", "data:image/jpeg;base64," + b64).put("detail", "high"))))))
+                val res = JSONObject(NetUtil.httpPostJson(SCHEME + OPENAI_HOST + "/v1/chat/completions", body.toString(),
+                    mapOf("Authorization" to "Bearer " + key)))
+                res.getJSONArray("choices").getJSONObject(0).getJSONObject("message").optString("content")
+            }
+            VisionProvider.GEMINI -> {
+                val body = JSONObject()
+                    .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemPrompt()))))
+                    .put("contents", JSONArray().put(JSONObject().put("role", "user").put("parts", JSONArray()
+                        .put(JSONObject().put("text", userPrompt(s)))
+                        .put(JSONObject().put("inline_data", JSONObject().put("mime_type", "image/jpeg").put("data", b64))))))
+                    .put("generationConfig", JSONObject().put("responseMimeType", "application/json").put("temperature", 0))
+                val url = SCHEME + GEMINI_HOST + "/v1beta/models/" + model + ":generateContent"
+                val res = JSONObject(NetUtil.httpPostJson(url, body.toString(), mapOf("x-goog-api-key" to key)))
+                val parts = res.getJSONArray("candidates").getJSONObject(0).getJSONObject("content").getJSONArray("parts")
+                (0 until parts.length()).joinToString("") { parts.getJSONObject(it).optString("text") }
+            }
+            VisionProvider.ANTHROPIC -> {
+                val body = JSONObject()
+                    .put("model", model)
+                    .put("max_tokens", 2048)
+                    .put("temperature", 0)
+                    .put("system", systemPrompt())
+                    .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", JSONArray()
+                        .put(JSONObject().put("type", "image").put("source",
+                            JSONObject().put("type", "base64").put("media_type", "image/jpeg").put("data", b64)))
+                        .put(JSONObject().put("type", "text").put("text", userPrompt(s))))))
+                val res = JSONObject(NetUtil.httpPostJson(SCHEME + ANTHROPIC_HOST + "/v1/messages", body.toString(),
+                    mapOf("x-api-key" to key, "anthropic-version" to "2023-06-01")))
+                val content = res.getJSONArray("content")
+                (0 until content.length()).map { content.getJSONObject(it) }
+                    .filter { it.optString("type") == "text" }.joinToString("") { it.optString("text") }
+            }
+        }
+    }
+
+    /**
+     * Pulls the JSON object out of the model's answer (strips code fences and chatter). If it fails
+     * to parse because a gershayim was typed as a bare ASCII quote between Hebrew letters (כ"ה),
+     * that quote is turned into the real gershayim ״ and parsing is retried.
+     */
+    fun extractJson(text: String?): JSONObject? {
+        if (text.isNullOrBlank()) return null
+        val a = text.indexOf('{')
+        val b = text.lastIndexOf('}')
+        if (a < 0 || b <= a) return null
+        val core = text.substring(a, b + 1)
+        return try {
+            JSONObject(core)
+        } catch (_: Exception) {
+            try {
+                JSONObject(core.replace(Regex("(?<=[\\u05D0-\\u05EA])\"(?=[\\u05D0-\\u05EA])"), "\u05F4"))
+            } catch (_: Exception) {
+                null
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ turning the answer into an event
+
+    private fun JSONObject.str(k: String): String? =
+        if (!has(k) || isNull(k)) null else optString(k).trim().takeIf { it.isNotEmpty() && it != "null" }
+
+    private val dateFmt = DateTimeFormatter.ofPattern("EEE, MMM d, yyyy", Locale.US)
+    private fun fmt(d: LocalDate) = d.format(dateFmt)
+    private fun dayName(d: DayOfWeek) = d.getDisplayName(TextStyle.FULL, Locale.US)
+    private fun hebOf(d: LocalDate): String {
+        val p = HebrewDate.partsOf(d)
+        return "${HebrewDate.letters(p.day)} ${p.monthHe} ${HebrewDate.letters(p.year)}"
+    }
+
+    /**
+     * Is [time] on [date] after the moment the Hebrew date changes (Settings \u2192 Clock & Hebrew date:
+     * shkiah or tzeis)? Uses today's downloaded zmanim when it's today, else a computed sunset.
+     */
+    private fun afterShkiah(date: LocalDate, time: LocalTime, s: AppSettings): Boolean {
+        val key = if (s.hebChange == HebChange.TZEIS) "tzeis" else "shkiah"
+        val z = DailyZmanim.state.value.day
+        if (z != null && z.date == date) {
+            z.entries.firstOrNull { it.key == key }?.time?.let { return time.isAfter(it.toLocalTime()) }
+        }
+        val lat = s.weatherLat
+        val lon = s.weatherLon
+        if (lat != null && lon != null) {
+            InviteDates.sunset(date, lat, lon, ZoneId.systemDefault())?.let { ss ->
+                val limit = if (s.hebChange == HebChange.TZEIS) ss.plusMinutes(45) else ss
+                return time.isAfter(limit.toLocalTime())
+            }
+        }
+        return time.isAfter(LocalTime.of(18, 0))
+    }
+
+    private fun defaultLengthMinutes(type: String?, title: String?): Long {
+        val t = ((type ?: "") + " " + (title ?: "")).lowercase(Locale.ROOT)
+        return when {
+            listOf("wedding", "חתונ", "חופה", "נישואי", "sheva", "שבע ברכות").any { it in t } -> 240
+            listOf("mitzvah", "מצוה", "מצווה", "engagement", "אירוסין", "וורט", "party").any { it in t } -> 180
+            else -> 120
+        }
+    }
+
+    fun resolve(o: JSONObject, s: AppSettings, defaultDay: LocalDate?, id: String, image: File?): ScanResult {
+        val review = mutableListOf<String>()
+        val today = LocalDate.now()
+
+        if (!o.optBoolean("legible", true)) review += "The photo was hard to read. Check every field."
+        val unsureArr = o.optJSONArray("uncertain_fields")
+        val unsure = if (unsureArr == null) emptyList() else (0 until unsureArr.length()).mapNotNull { i -> unsureArr.optString(i).takeIf { v -> v.isNotBlank() } }
+        if (unsure.isNotEmpty()) review += "The scanner wasn't sure about: " + unsure.joinToString(", ") { it.replace('_', ' ') } + "."
+
+        val type = o.str("event_type")
+        val title = o.str("title") ?: type?.replace('_', ' ')?.replaceFirstChar { it.uppercase() }
+        if (title == null) review += "No title found: add one."
+        val hebRaw = o.str("hebrew_date_raw")
+        val weekdayRaw = o.str("weekday_raw")
+        val weekdayNum = if (o.has("weekday") && !o.isNull("weekday")) o.optInt("weekday", 0) else null
+        val weekday = InviteDates.parseWeekday(weekdayRaw) ?: InviteDates.weekdayFromNumber(weekdayNum)
+        val eveningMarker = o.optBoolean("evening_marker", false) || InviteDates.hasEveningMarker(hebRaw, weekdayRaw)
+        val start = InviteDates.parseTime(o.str("start_time"))
+        var end = InviteDates.parseTime(o.str("end_time"))
+
+        // ---- civil date printed on the card
+        val printed: LocalDate? = o.str("civil_date")?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
+        val civil: LocalDate? = if (printed != null && !o.optBoolean("civil_year_printed", true)) {
+            // Year not printed: recompute locally instead of trusting the model's year.
+            val month = printed.month
+            val dom = printed.dayOfMonth
+            var c = runCatching { LocalDate.of(today.year, month, dom) }.getOrNull() ?: printed
+            if (c.isBefore(today)) c = c.plusYears(1)
+            review += "Year not printed: assumed ${c.year}."
+            c
+        } else {
+            printed
+        }
+
+        // ---- Hebrew date, converted locally
+        val h = InviteDates.parseHebrew(hebRaw)
+        if (hebRaw != null && h == null) review += "Couldn't read the Hebrew date \u201C$hebRaw\u201D: check the date."
+        val hebDay: LocalDate? = when {
+            h == null -> null
+            h.year != null -> InviteDates.toCivil(h, h.year)
+            else -> InviteDates.upcoming(h, today)
+        }
+        if (h != null) {
+            if (hebDay == null) review += "\u201C$hebRaw\u201D doesn't exist in that year (that month has 29 days): check the date."
+            else if (h.year == null) review += "Hebrew year not printed: assumed the coming \u201C$hebRaw\u201D (${fmt(hebDay)})."
+        }
+
+        // ---- pick the date. A Hebrew date starts the evening before, so both are possible.
+        val date: LocalDate
+        when {
+            civil != null && hebDay != null -> {
+                date = civil
+                val ok = civil == hebDay || (civil == hebDay.minusDays(1) && (eveningMarker || (start != null && afterShkiah(civil, start, s))))
+                if (!ok) review += "The two dates on the card don't match: ${fmt(civil)} is ${hebOf(civil)}, but the card also says \u201C$hebRaw\u201D (${fmt(hebDay)}). Using ${fmt(civil)}."
+            }
+            civil != null -> date = civil
+            hebDay != null -> {
+                val evening = hebDay.minusDays(1)
+                date = when {
+                    weekday != null && hebDay.dayOfWeek == weekday -> hebDay
+                    weekday != null && evening.dayOfWeek == weekday -> {
+                        review += "\u201C$hebRaw\u201D begins the evening before; the card's ${dayName(weekday)} means ${fmt(evening)}."
+                        evening
+                    }
+                    eveningMarker -> {
+                        review += "The card says it's the night of \u201C$hebRaw\u201D, which begins the evening before: ${fmt(evening)}."
+                        evening
+                    }
+                    else -> hebDay
+                }
+                if (weekday != null && date.dayOfWeek != weekday) {
+                    review += "The weekday on the card (${dayName(weekday)}) doesn't match \u201C$hebRaw\u201D (${fmt(hebDay)}): check the date."
+                }
+                if (date == hebDay && weekday == null && !eveningMarker && start != null && afterShkiah(hebDay, start, s)) {
+                    review += "Evening event: some invitations give the Hebrew date that starts that night, which would be ${fmt(evening)}. Using ${fmt(hebDay)}."
+                }
+            }
+            else -> {
+                date = defaultDay ?: today
+                review += "No date found on the invitation: set the date."
+            }
+        }
+        if (civil != null && weekday != null && civil.dayOfWeek != weekday) {
+            review += "The weekday on the card (${dayName(weekday)}) doesn't match ${fmt(civil)}: check the date."
+        }
+        if (date.isBefore(today)) review += "This date has already passed."
+
+        // ---- times
+        if (start == null) {
+            review += "No time found: saved as all-day. Turn off \u201CAll day\u201D to set a time."
+            end = null
+        } else {
+            val e0 = end
+            if (e0 == null) {
+                val mins = defaultLengthMinutes(type, title)
+                val e = start.plusMinutes(mins)
+                end = if (e.isBefore(start)) LocalTime.of(23, 59) else e
+                review += "End time not printed: assumed ${mins / 60} hours."
+            } else if (!e0.isAfter(start)) {
+                review += "It ends after midnight ($e0); the end is set to 11:59 PM."
+                end = LocalTime.of(23, 59)
+            }
+            if (start.hour < 7) review += "Check the time: $start is very early. AM/PM may have been misread."
+        }
+
+        // ---- notes: everything on the card that isn't a field, full schedule kept
+        val lines = mutableListOf<String>()
+        hebRaw?.let { lines += it }
+        o.str("civil_date_raw")?.let { if (it != hebRaw) lines += it }
+        val sched = o.optJSONArray("schedule")
+        if (sched != null && sched.length() > 0) {
+            for (i in 0 until sched.length()) {
+                val item = sched.optJSONObject(i) ?: continue
+                val label = item.str("label") ?: item.str("raw") ?: continue
+                val t = InviteDates.parseTime(item.str("time"))
+                lines += "\u2022 " + label + (if (t != null) "  $t" else "")
+            }
+        }
+        o.str("hosts")?.let { lines += it }
+        o.str("phone")?.let { lines += "\u260E " + it }
+        o.str("notes")?.let { lines += it }
+        lines += "(From a scanned invitation)"
+
+        val location = listOfNotNull(o.str("venue"), o.str("address")).joinToString(", ")
+        val draft = CustomEvent(
+            id = id,
+            title = title ?: "",
+            date = date,
+            start = start,
+            end = if (start == null) null else end,
+            notes = lines.joinToString("\n"),
+            showInClock = true,
+            location = location,
+            imagePath = image?.absolutePath ?: "",
+            hebrewDateRaw = hebRaw ?: "",
+        )
+        return ScanResult(draft, review.distinct())
+    }
+}
