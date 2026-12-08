@@ -72,11 +72,12 @@ object EventStore {
     /** Same shape as tablet-calendar events, so every list can show both. All-day = UTC midnight, like Android. */
     fun toCalEvent(ev: CustomEvent, day: LocalDate): CalEvent {
         val zone = ZoneId.systemDefault()
-        return if (ev.start == null) {
+        val st = ev.start
+        return if (st == null) {
             val b = day.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli()
             CalEvent(ev.title.ifBlank { "(No title)" }, b, b + 86_400_000L, true, RED, "CamDeck", ev.id)
         } else {
-            val b = day.atTime(ev.start).atZone(zone).toInstant().toEpochMilli()
+            val b = day.atTime(st).atZone(zone).toInstant().toEpochMilli()
             var e = ev.end?.let { day.atTime(it).atZone(zone).toInstant().toEpochMilli() } ?: (b + 3600_000L)
             if (e <= b) e = b + 3600_000L
             CalEvent(ev.title.ifBlank { "(No title)" }, b, e, false, RED, "CamDeck", ev.id)
@@ -85,19 +86,27 @@ object EventStore {
 
     /**
      * Events to show in red next to the clock: the event's own day, plus [CustomEvent.daysBefore]
-     * days ahead of it. Timed events drop off once they have ended.
+     * days ahead of it.
+     *
+     * Today's events stay up for the whole day. Before, a timed event disappeared as soon as its end
+     * time passed, and a new event got 9:00–10:00 by default, so an event added in the afternoon
+     * never showed at all. Events that are over sort last.
      */
     fun clockItems(s: AppSettings, now: LocalDateTime = LocalDateTime.now()): List<Pair<LocalDate, CustomEvent>> {
         if (!s.eventsInClock) return emptyList()
         val today = now.toLocalDate()
         val maxAhead = (s.customEvents.filter { it.showInClock }.maxOfOrNull { it.daysBefore } ?: 0).coerceIn(0, 30)
         return occurrences(s, today, today.plusDays(maxAhead.toLong()))
-            .filter { (day, ev) ->
-                val st = ev.start
-                val ended = day == today && st != null && now.toLocalTime().isAfter(ev.end ?: st.plusHours(1))
-                ev.showInClock && !day.isAfter(today.plusDays(ev.daysBefore.toLong())) && !ended
-            }
-            .sortedWith(compareBy({ it.first }, { it.second.start }))
+            .filter { (day, ev) -> ev.showInClock && !day.isAfter(today.plusDays(ev.daysBefore.toLong())) }
+            .sortedWith(compareBy({ isOver(it.first, it.second, now) }, { it.first }, { it.second.start }))
+    }
+
+    /** True once an event has ended (all-day events: once the day is over). */
+    fun isOver(day: LocalDate, ev: CustomEvent, now: LocalDateTime = LocalDateTime.now()): Boolean {
+        val st = ev.start ?: return day.isBefore(now.toLocalDate())
+        if (day.isBefore(now.toLocalDate())) return true
+        if (day.isAfter(now.toLocalDate())) return false
+        return now.toLocalTime().isAfter(ev.end ?: st.plusHours(1))
     }
 
     // ------------------------------------------------------------ writing
