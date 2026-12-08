@@ -71,11 +71,19 @@ enum class WeatherSource(val label: String, val short: String) {
     OPEN_METEO("Open-Meteo \u2014 free, worldwide", "Open-Meteo"),
 }
 
+/** Which vision model service reads scanned invitations. Only one key is used at a time. */
+enum class VisionProvider(val label: String, val defaultModel: String) {
+    OPENAI("OpenAI", "gpt-4o"),
+    GEMINI("Google Gemini", "gemini-2.5-flash"),
+    ANTHROPIC("Anthropic Claude", "claude-sonnet-4-5"),
+}
+
 enum class Repeat(val label: String) { NONE("Once"), WEEKLY("Every week"), YEARLY("Every year") }
 
 /**
  * An event added in CamDeck. CamDeck keeps its own copy (so it survives even without calendar
  * access) and mirrors it into the tablet's calendar as a backup ([phoneEventId], -1 = not yet).
+ * Text is stored as-is (UTF-8 JSON), so Hebrew gershayim ״ and geresh ׳ are kept exactly.
  */
 data class CustomEvent(
     val id: String = UUID.randomUUID().toString(),
@@ -88,6 +96,9 @@ data class CustomEvent(
     val showInClock: Boolean = true,   // red, next to the time and date
     val daysBefore: Int = 0,           // start showing next to the time this many days early
     val phoneEventId: Long = -1L,
+    val location: String = "",
+    val imagePath: String = "",        // scanned invitation, stored in the app's private files
+    val hebrewDateRaw: String = "",    // Hebrew date exactly as printed on the invitation
 ) {
     /** True when this event happens on [d] (repeats included). */
     fun occursOn(d: LocalDate): Boolean = when (repeat) {
@@ -101,6 +112,7 @@ data class CustomEvent(
         .put("start", start?.toString() ?: "").put("end", end?.toString() ?: "")
         .put("notes", notes).put("repeat", repeat.name).put("showInClock", showInClock)
         .put("daysBefore", daysBefore).put("phoneEventId", phoneEventId)
+        .put("location", location).put("imagePath", imagePath).put("hebrewDateRaw", hebrewDateRaw)
 
     companion object {
         fun fromJson(o: JSONObject): CustomEvent? = try {
@@ -116,6 +128,9 @@ data class CustomEvent(
                 showInClock = o.optBoolean("showInClock", true),
                 daysBefore = o.optInt("daysBefore", 0),
                 phoneEventId = o.optLong("phoneEventId", -1L),
+                location = o.optString("location", ""),
+                imagePath = o.optString("imagePath", ""),
+                hebrewDateRaw = o.optString("hebrewDateRaw", ""),
             )
         } catch (_: Exception) { null }
     }
@@ -266,6 +281,10 @@ data class AppSettings(
     val customEvents: List<CustomEvent> = emptyList(),
     val eventsCalendarId: Long = -1L,                 // tablet calendar used as backup (-1 = CamDeck's own)
     val eventsInClock: Boolean = true,
+    // Invitation scanner (one outbound vision API key, never exported or logged)
+    val visionProvider: VisionProvider = VisionProvider.OPENAI,
+    val visionModel: String = "",                     // blank = the provider's default
+    val visionKey: String = "",
 
     val widgets: List<WidgetSlot> = emptyList(),
     val widgetsInteractive: Boolean = false,   // locked: widgets are display-only
@@ -310,6 +329,7 @@ data class AppSettings(
         o.put("hebChange", hebChange.name).put("hebNightLabel", hebNightLabel).put("homeReturnSec", homeReturnSec)
         o.put("customEvents", JSONArray().also { a -> customEvents.forEach { a.put(it.toJson()) } })
         o.put("eventsCalendarId", eventsCalendarId).put("eventsInClock", eventsInClock)
+        o.put("visionProvider", visionProvider.name).put("visionModel", visionModel).put("visionKey", visionKey)
         o.put("widgets", JSONArray().also { a ->
             widgets.forEach {
                 a.put(JSONObject().put("id", it.id).put("heightDp", it.heightDp).put("placement", it.placement.name))
@@ -407,6 +427,9 @@ data class AppSettings(
                 customEvents = evs,
                 eventsCalendarId = o.optLong("eventsCalendarId", d.eventsCalendarId),
                 eventsInClock = o.optBoolean("eventsInClock", d.eventsInClock),
+                visionProvider = enumOr(o.optString("visionProvider"), d.visionProvider),
+                visionModel = o.optString("visionModel", d.visionModel),
+                visionKey = o.optString("visionKey", d.visionKey),
                 widgets = widgets,
                 widgetsInteractive = o.optBoolean("widgetsInteractive", d.widgetsInteractive),
                 pin = o.optString("pin", d.pin),

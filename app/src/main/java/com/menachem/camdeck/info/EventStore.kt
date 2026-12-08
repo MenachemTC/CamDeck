@@ -27,12 +27,12 @@ import java.time.ZoneOffset
 import java.util.TimeZone
 
 /**
- * Events added in CamDeck.
+ * Events added in CamDeck (by hand or from a scanned invitation).
  *
  * The list in CamDeck's settings is the master copy, so events show even if calendar access is
  * off. Each event is also written to a calendar on the tablet as a backup: by default a calendar
- * called "CamDeck" that lives only on this tablet, or any writable calendar picked in Settings
- * (pick a Google calendar to have it backed up online too).
+ * called "CamDeck" that lives only on this tablet, or any writable calendar picked in Settings.
+ * A scanned invitation photo stays only in CamDeck's private files and is never copied there.
  *
  * Calendar writes run one at a time on a background thread, so the screen never waits for them and
  * two quick edits can't create two copies.
@@ -86,11 +86,7 @@ object EventStore {
 
     /**
      * Events to show in red next to the clock: the event's own day, plus [CustomEvent.daysBefore]
-     * days ahead of it.
-     *
-     * Today's events stay up for the whole day. Before, a timed event disappeared as soon as its end
-     * time passed, and a new event got 9:00–10:00 by default, so an event added in the afternoon
-     * never showed at all. Events that are over sort last.
+     * days ahead of it. Today's events stay up for the whole day; events that are over sort last.
      */
     fun clockItems(s: AppSettings, now: LocalDateTime = LocalDateTime.now()): List<Pair<LocalDate, CustomEvent>> {
         if (!s.eventsInClock) return emptyList()
@@ -124,6 +120,10 @@ object EventStore {
 
     fun delete(context: Context, ev: CustomEvent) {
         Prefs.update { st -> st.copy(customEvents = st.customEvents.filterNot { it.id == ev.id }) }
+        // The scanned invitation photo lives only in the app's private files: remove it with the event.
+        if (ev.imagePath.isNotBlank()) {
+            try { java.io.File(ev.imagePath).delete() } catch (_: Exception) {}
+        }
         val app = context.applicationContext
         val phoneId = ev.phoneEventId
         if (phoneId > 0) scope.launch {
@@ -207,6 +207,7 @@ object EventStore {
         v.put(CalendarContract.Events.CALENDAR_ID, calId)
         v.put(CalendarContract.Events.TITLE, ev.title.ifBlank { "(No title)" })
         v.put(CalendarContract.Events.DESCRIPTION, ev.notes)
+        v.put(CalendarContract.Events.EVENT_LOCATION, ev.location)
         val rrule = when (ev.repeat) {
             Repeat.NONE -> null
             Repeat.WEEKLY -> "FREQ=WEEKLY"
