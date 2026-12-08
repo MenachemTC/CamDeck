@@ -50,13 +50,14 @@ import java.util.Locale
 
 /**
  * Add or edit an event. Saved in CamDeck right away and backed up to the tablet calendar in the
- * background. [initial] = null for a new event on [day].
+ * background. [initial] = null for a new event on [day]. New events start as all-day; turn
+ * "All day" off to pick times.
  */
 @Composable
 fun EventEditorDialog(initial: CustomEvent?, day: LocalDate, onDismiss: () -> Unit) {
     val context = LocalContext.current
     val s = Prefs.current
-    var e by remember { mutableStateOf(initial ?: CustomEvent(date = day, start = LocalTime.of(9, 0), end = LocalTime.of(10, 0))) }
+    var e by remember { mutableStateOf(initial ?: CustomEvent(date = day)) }
     var confirmDelete by remember { mutableStateOf(false) }
     val isNew = initial == null
     val timeFmt = DateTimeFormatter.ofPattern(if (s.use24h) "HH:mm" else "h:mm a", Locale.US)

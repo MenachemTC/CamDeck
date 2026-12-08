@@ -64,9 +64,9 @@ object CalendarRepository {
     suspend fun refresh(context: Context, s: AppSettings) = withContext(Dispatchers.IO) {
         val now = System.currentTimeMillis()
         val today = LocalDate.now()
+        // CamDeck's own events: today's stay listed all day, even after their time.
         val custom = EventStore.occurrences(s, today, today.plusDays(s.calendarDays.coerceIn(1, 31).toLong()))
             .map { (d, ev) -> EventStore.toCalEvent(ev, d) }
-            .filter { it.allDay || it.end > now }
         if (!hasPermission(context)) {
             _events.value = custom.sortedBy { it.begin }
             return@withContext
