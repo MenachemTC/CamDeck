@@ -268,7 +268,7 @@ private fun eventTime(ev: CalEvent, use24h: Boolean): String {
 
 /**
  * Big month view: every cell lists its holidays and events. Tap a day for its details, where
- * events can be added; tap one of your events to edit it.
+ * events can be added by hand or scanned from an invitation; tap one of your events to edit it.
  */
 @Composable
 fun CalendarDetailDialog(s: AppSettings, onDismiss: () -> Unit) {
@@ -285,6 +285,7 @@ fun CalendarDetailDialog(s: AppSettings, onDismiss: () -> Unit) {
     LaunchedEffect(shown, s.calendarIds, live.customEvents) { events = CalendarRepository.monthEvents(context, shown, s.calendarIds) }
     // null = closed; otherwise (event to edit, or null for a new one) and its day
     var editing by remember { mutableStateOf<Pair<CustomEvent?, LocalDate>?>(null) }
+    var scanning by remember { mutableStateOf(false) }
     val cells = remember(shown) { buildCells(shown) }
     val hebrew = s.hebrewDateHebrew
     val title = shown.month.getDisplayName(TextStyle.FULL, Locale.getDefault()) + " " + shown.year
@@ -324,11 +325,13 @@ fun CalendarDetailDialog(s: AppSettings, onDismiss: () -> Unit) {
                 selected, byDate[selected].orEmpty(), events[selected].orEmpty(), s,
                 Modifier.weight(1f).fillMaxHeight(),
                 onAdd = { editing = null to selected },
+                onScan = { scanning = true },
                 onEdit = { id -> live.customEvents.firstOrNull { it.id == id }?.let { editing = it to selected } }
             )
         }
     }
-    editing?.let { (ev, day) -> EventEditorDialog(ev, day) { editing = null } }
+    editing?.let { (ev, day) -> EventEditorDialog(ev, day, { editing = null }) }
+    if (scanning) InviteScanDialog(selected) { scanning = false }
 }
 
 @Composable
@@ -387,7 +390,7 @@ private fun BigDayCell(
             if (used < maxLines) {
                 Text(
                     ev.title, color = if (ev.customId.isNotEmpty()) Color(EventStore.RED) else Palette.Good,
-                    fontSize = 10.sp, lineHeight = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis
+                    fontSize = 10.sp, lineHeight = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, style = bidiStyle()
                 )
                 used++
             }
@@ -405,6 +408,7 @@ private fun DayDetails(
     s: AppSettings,
     modifier: Modifier,
     onAdd: () -> Unit,
+    onScan: () -> Unit,
     onEdit: (String) -> Unit,
 ) {
     val zst by DailyZmanim.state.collectAsState()
@@ -421,12 +425,13 @@ private fun DayDetails(
         if (holidays.isNotEmpty()) {
             SectionLabel("Jewish calendar")
             holidays.forEach { h ->
-                Text(itemTitle(h, s.hebrewDateHebrew), color = itemColor(h), fontSize = 14.sp, modifier = Modifier.padding(vertical = 1.dp))
+                Text(itemTitle(h, s.hebrewDateHebrew), color = itemColor(h), fontSize = 14.sp, modifier = Modifier.padding(vertical = 1.dp), style = bidiStyle())
             }
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.weight(1f)) { SectionLabel("Events") }
-            TextButton(onClick = onAdd) { Text("+ Add event") }
+            TextButton(onClick = onScan) { Text("\uD83D\uDCF7 Scan") }
+            TextButton(onClick = onAdd) { Text("+ Add") }
         }
         if (events.isEmpty()) {
             Text(
@@ -447,7 +452,10 @@ private fun DayDetails(
                 Box(Modifier.width(4.dp).height(30.dp).background(Color(ev.color or 0xFF000000.toInt()), RoundedCornerShape(2.dp)))
                 Spacer(Modifier.width(8.dp))
                 Column(Modifier.weight(1f)) {
-                    Text(ev.title, color = if (mine) Color(EventStore.RED) else Palette.Text, fontSize = 14.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Text(
+                        ev.title, color = if (mine) Color(EventStore.RED) else Palette.Text, fontSize = 14.sp, maxLines = 2,
+                        overflow = TextOverflow.Ellipsis, style = bidiStyle()
+                    )
                     Text(eventTime(ev, s.use24h) + if (ev.calendarName.isNotBlank()) "  \u00B7  ${ev.calendarName}" else "", color = Palette.TextDim, fontSize = 11.sp, maxLines = 1)
                 }
                 if (mine) Text("Edit", color = Palette.Accent, fontSize = 12.sp)
