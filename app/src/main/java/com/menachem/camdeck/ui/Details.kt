@@ -19,8 +19,10 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
@@ -34,6 +36,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
@@ -68,6 +71,7 @@ import java.time.format.DateTimeFormatter
 import java.time.format.TextStyle
 import java.util.Date
 import java.util.Locale
+import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
 
 /**
@@ -264,16 +268,20 @@ private fun itemColor(h: HolidayItem): Color = when (h.category) {
     else -> Palette.TextDim
 }
 
-private fun eventTime(ev: CalEvent, use24h: Boolean): String {
-    if (ev.allDay) return "All day"
-    val f = SimpleDateFormat(if (use24h) "HH:mm" else "h:mm a", Locale.getDefault())
-    return f.format(Date(ev.begin)) + " \u2013 " + f.format(Date(ev.end))
-}
+private fun evColor(ev: CalEvent): Color = Color(ev.color or 0xFF000000.toInt())
+
+/** Black or white text, whichever reads better on [bg] (Google Calendar's filled event chips). */
+private fun onColor(bg: Color): Color =
+    if (0.299f * bg.red + 0.587f * bg.green + 0.114f * bg.blue > 0.6f) Color(0xFF111111) else Color.White
+
+private fun shortTime(ev: CalEvent, use24h: Boolean): String =
+    ev.startTime().format(DateTimeFormatter.ofPattern(if (use24h) "HH:mm" else "h:mma", Locale.US)).lowercase().replace(":00", "")
 
 /**
- * Big month view: every cell lists its holidays and events. Tap a day for its details, where
- * events can be added by hand or scanned from an invitation; tap one of your events to edit it.
- * Swipe left/right on the grid to change month.
+ * Big month view, laid out like Google Calendar's month view: each day lists its holidays, then
+ * all-day events as filled coloured bars and timed events as a coloured dot, time and title.
+ * Tap a day for its schedule on the right; tap an event there for its details. Swipe left/right
+ * on the grid (or use the arrows) to change month.
  */
 @Composable
 fun CalendarDetailDialog(s: AppSettings, onDismiss: () -> Unit) {
@@ -290,6 +298,7 @@ fun CalendarDetailDialog(s: AppSettings, onDismiss: () -> Unit) {
     LaunchedEffect(shown, s.calendarIds, live.customEvents) { events = CalendarRepository.monthEvents(context, shown, s.calendarIds) }
     // null = closed; otherwise (event to edit, or null for a new one) and its day
     var editing by remember { mutableStateOf<Pair<CustomEvent?, LocalDate>?>(null) }
+    var viewing by remember { mutableStateOf<Pair<CalEvent, LocalDate>?>(null) }
     var scanning by remember { mutableStateOf(false) }
     val cells = remember(shown) { buildCells(shown) }
     val hebrew = s.hebrewDateHebrew
@@ -309,13 +318,13 @@ fun CalendarDetailDialog(s: AppSettings, onDismiss: () -> Unit) {
                     listOf(DayOfWeek.SUNDAY, DayOfWeek.MONDAY, DayOfWeek.TUESDAY, DayOfWeek.WEDNESDAY,
                         DayOfWeek.THURSDAY, DayOfWeek.FRIDAY, DayOfWeek.SATURDAY).forEach { dow ->
                         Text(
-                            dow.getDisplayName(TextStyle.SHORT, Locale.getDefault()),
+                            dow.getDisplayName(TextStyle.SHORT, Locale.getDefault()).uppercase(Locale.getDefault()),
                             color = if (dow == DayOfWeek.SATURDAY) Palette.Accent else Palette.TextDim,
-                            fontSize = 13.sp, textAlign = TextAlign.Center, modifier = Modifier.weight(1f)
+                            fontSize = 12.sp, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center, modifier = Modifier.weight(1f)
                         )
                     }
                 }
-                // Weeks stretch to fill the space but never get shorter than 76 dp; then they scroll.
+                // Weeks stretch to fill the space but never get shorter than 84 dp; then they scroll.
                 // Swipe left/right to change month.
                 val weeks = cells.size / 7
                 var drag by remember { mutableStateOf(0f) }
@@ -330,21 +339,21 @@ fun CalendarDetailDialog(s: AppSettings, onDismiss: () -> Unit) {
                         onDragCancel = { drag = 0f },
                     ) { change, amount -> change.consume(); drag += amount }
                 }) {
-                  val rowH = maxOf(76.dp, maxHeight / weeks)
-                  Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-                cells.chunked(7).forEach { week ->
-                    Row(Modifier.height(rowH).fillMaxWidth()) {
-                        week.forEachIndexed { col, cell ->
-                            Box(Modifier.weight(1f).fillMaxHeight().padding(2.dp)) {
-                                if (cell != null) BigDayCell(
-                                    cell, col == 6, cell.date == today, cell.date == selected,
-                                    byDate[cell.date].orEmpty(), events[cell.date].orEmpty(), s
-                                ) { selected = cell.date }
+                    val rowH = maxOf(84.dp, maxHeight / weeks)
+                    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+                        cells.chunked(7).forEach { week ->
+                            Row(Modifier.height(rowH).fillMaxWidth()) {
+                                week.forEachIndexed { col, cell ->
+                                    Box(Modifier.weight(1f).fillMaxHeight().padding(1.dp)) {
+                                        if (cell != null) BigDayCell(
+                                            cell, col == 6, cell.date == today, cell.date == selected,
+                                            byDate[cell.date].orEmpty(), events[cell.date].orEmpty(), s
+                                        ) { selected = cell.date }
+                                    }
+                                }
                             }
                         }
                     }
-                }
-                  }
                 }
             }
             DayDetails(
@@ -352,9 +361,12 @@ fun CalendarDetailDialog(s: AppSettings, onDismiss: () -> Unit) {
                 Modifier.weight(1f).fillMaxHeight(),
                 onAdd = { editing = null to selected },
                 onScan = { scanning = true },
-                onEdit = { id -> live.customEvents.firstOrNull { it.id == id }?.let { editing = it to selected } }
+                onOpen = { ev -> viewing = ev to selected },
             )
         }
+    }
+    viewing?.let { (ev, day) ->
+        EventDetailDialog(ev, day, s, onEdit = { c -> viewing = null; editing = c to day }) { viewing = null }
     }
     editing?.let { (ev, day) -> EventEditorDialog(ev, day, { editing = null }) }
     if (scanning) InviteScanDialog(selected) { scanning = false }
@@ -373,27 +385,37 @@ private fun BigDayCell(
 ) {
     val major = holidays.any { it.major }
     val bg = when {
-        isSelected -> Palette.Accent.copy(alpha = 0.32f)
-        isToday -> Palette.Accent.copy(alpha = 0.18f)
-        major -> Palette.Accent2.copy(alpha = 0.18f)
+        isSelected -> Palette.Accent.copy(alpha = 0.22f)
+        major -> Palette.Accent2.copy(alpha = 0.16f)
         shabbos -> Palette.CardHi
         else -> Palette.Card
     }
     // Candle lighting / havdalah are shown in the day panel; the cell keeps holidays, parsha and events.
     val lines = holidays.filter { it.category != "candles" && it.category != "havdalah" }
+    // All-day events first (like Google Calendar), then timed events by start.
+    val evs = events.sortedWith(compareBy({ !it.allDay }, { it.begin }))
     Column(
         Modifier
             .fillMaxSize()
-            .clip(RoundedCornerShape(10.dp))
+            .clip(RoundedCornerShape(8.dp))
             .background(bg)
+            .then(if (isSelected) Modifier.border(2.dp, Palette.Accent, RoundedCornerShape(8.dp)) else Modifier)
             .clickable { onClick() }
-            .padding(horizontal = 5.dp, vertical = 3.dp)
+            .padding(horizontal = 3.dp, vertical = 2.dp),
+        verticalArrangement = Arrangement.spacedBy(1.dp)
     ) {
-        Row(verticalAlignment = Alignment.Top) {
-            Text(
-                "${cell.date.dayOfMonth}", color = if (isToday) Palette.Accent else Palette.Text,
-                fontSize = 16.sp, fontWeight = if (isToday) FontWeight.Bold else FontWeight.Medium, modifier = Modifier.weight(1f)
-            )
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            // Today: the date in a filled circle, as in Google Calendar.
+            Box(
+                Modifier.size(24.dp).clip(CircleShape).background(if (isToday) Palette.Accent else Color.Transparent),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    "${cell.date.dayOfMonth}", color = if (isToday) Color(0xFF00131F) else Palette.Text,
+                    fontSize = 13.sp, fontWeight = if (isToday) FontWeight.Bold else FontWeight.Medium
+                )
+            }
+            Spacer(Modifier.weight(1f))
             Text(
                 when {
                     cell.hDay == 1 && s.hebrewLetters -> cell.hMonthHe
@@ -401,7 +423,7 @@ private fun BigDayCell(
                     s.hebrewLetters -> HebrewDate.gematria(cell.hDay)
                     else -> "${cell.hDay}"
                 },
-                color = if (cell.hDay == 1) Palette.Accent2 else Palette.TextDim, fontSize = 12.sp, maxLines = 1
+                color = if (cell.hDay == 1) Palette.Accent2 else Palette.TextDim, fontSize = 11.sp, maxLines = 1
             )
         }
         val maxLines = 4
@@ -412,20 +434,42 @@ private fun BigDayCell(
                 used++
             }
         }
-        events.forEach { ev ->
+        evs.forEach { ev ->
             if (used < maxLines) {
-                Text(
-                    ev.title, color = if (ev.customId.isNotEmpty()) Color(EventStore.RED) else Palette.Good,
-                    fontSize = 10.sp, lineHeight = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, style = bidiStyle()
-                )
+                val c = evColor(ev)
+                if (ev.allDay) {
+                    Text(
+                        ev.title, color = onColor(c), fontSize = 10.sp, lineHeight = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(4.dp)).background(c).padding(horizontal = 4.dp, vertical = 1.dp),
+                        style = bidiStyle()
+                    )
+                } else {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(Modifier.size(6.dp).clip(CircleShape).background(c))
+                        Spacer(Modifier.width(3.dp))
+                        Text(
+                            shortTime(ev, s.use24h) + " " + ev.title, color = Palette.Text, fontSize = 10.sp, lineHeight = 12.sp,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis, style = bidiStyle()
+                        )
+                    }
+                }
                 used++
             }
         }
-        val more = lines.size + events.size - used
+        val more = lines.size + evs.size - used
         if (more > 0) Text("+$more more", color = Palette.TextDim, fontSize = 9.sp)
     }
 }
 
+/**
+ * The selected day, laid out like Google Calendar's day schedule:
+ *  - the date (today in a filled circle), the Hebrew date, and a small Zmanim button;
+ *  - holidays and candle lighting / Shabbos end;
+ *  - all-day events as filled coloured bars;
+ *  - timed events with their times in a left column and a coloured bar; on today, events that are
+ *    over are dimmed and a red "now" line sits between the past and the coming ones.
+ * Tap any event for its details.
+ */
 @Composable
 private fun DayDetails(
     day: LocalDate,
@@ -435,11 +479,13 @@ private fun DayDetails(
     modifier: Modifier,
     onAdd: () -> Unit,
     onScan: () -> Unit,
-    onEdit: (String) -> Unit,
+    onOpen: (CalEvent) -> Unit,
 ) {
     val zst by DailyZmanim.state.collectAsState()
     val context = LocalContext.current
     val hebrewZ = s.zNames == ZNames.HEBREW
+    val today = LocalDate.now()
+    val isToday = day == today
     // Zmanim for the selected day: hidden until asked for; stays open while you tap other days.
     var showZ by remember { mutableStateOf(false) }
     var zErr by remember(day) { mutableStateOf("") }
@@ -458,6 +504,16 @@ private fun DayDetails(
             zLoading = false
         }
     }
+    var now by remember { mutableStateOf(LocalDateTime.now()) }
+    LaunchedEffect(isToday) {
+        while (isToday) {
+            delay(30_000)
+            now = LocalDateTime.now()
+        }
+    }
+    val allDay = events.filter { it.allDay }
+    val timed = events.filter { !it.allDay }.sortedBy { it.begin }
+
     Column(
         modifier
             .clip(RoundedCornerShape(16.dp))
@@ -465,10 +521,27 @@ private fun DayDetails(
             .padding(12.dp)
             .verticalScroll(rememberScrollState())
     ) {
+        // ---- header
         Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(
+                    day.dayOfWeek.getDisplayName(TextStyle.SHORT, Locale.getDefault()).uppercase(Locale.getDefault()),
+                    color = if (isToday) Palette.Accent else Palette.TextDim, fontSize = 12.sp, fontWeight = FontWeight.SemiBold
+                )
+                Box(
+                    Modifier.size(44.dp).clip(CircleShape).background(if (isToday) Palette.Accent else Color.Transparent),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        "${day.dayOfMonth}", color = if (isToday) Color(0xFF00131F) else Palette.Text,
+                        fontSize = 24.sp, fontWeight = FontWeight.Medium
+                    )
+                }
+            }
+            Spacer(Modifier.width(10.dp))
             Column(Modifier.weight(1f)) {
-                Text(day.format(DateTimeFormatter.ofPattern("EEEE, MMMM d", Locale.getDefault())), color = Palette.Text, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
-                Text(hebDateText(day, s.hebrewDateHebrew), color = Palette.Accent, fontSize = 15.sp)
+                Text(day.format(DateTimeFormatter.ofPattern("MMMM yyyy", Locale.getDefault())), color = Palette.Text, fontSize = 15.sp)
+                Text(hebDateText(day, s.hebrewDateHebrew), color = Palette.Accent, fontSize = 14.sp)
             }
             // Small toggle for this day's zmanim.
             Text(
@@ -483,6 +556,18 @@ private fun DayDetails(
         }
         if (showZ) {
             val f = DateTimeFormatter.ofPattern(if (s.use24h) "HH:mm" else "h:mm a", Locale.US)
+            // Candle lighting / Shabbos end for this day from Hebcal's calendar, when the zmanim
+            // source didn't give them (Hebcal's daily zmanim don't include them).
+            val have = zDay?.entries?.map { it.key }.orEmpty().toSet()
+            val extra = holidays.mapNotNull { h ->
+                val t = h.time ?: return@mapNotNull null
+                when {
+                    h.category == "candles" && "candles" !in have -> DailyZmanim.Entry("candles", "Candle lighting", "", t)
+                    h.category == "havdalah" && "shabbosEnds" !in have -> DailyZmanim.Entry("shabbosEnds", "Shabbos/Yom Tov ends", "", t)
+                    else -> null
+                }
+            }
+            val entries = ((zDay?.entries ?: emptyList()) + extra).sortedBy { it.time }
             Column(
                 Modifier
                     .fillMaxWidth()
@@ -492,17 +577,21 @@ private fun DayDetails(
                     .padding(horizontal = 10.dp, vertical = 6.dp)
             ) {
                 when {
-                    zDay != null && zDay.entries.isNotEmpty() -> {
-                        zDay.entries.forEach { e ->
+                    entries.isNotEmpty() -> {
+                        entries.forEach { e ->
+                            val weekly = e.key in DailyZmanim.WEEKLY_KEYS
                             Row(Modifier.fillMaxWidth().padding(vertical = 1.dp)) {
                                 Text(
-                                    DailyZmanim.label(e.key, hebrewZ, e), color = Palette.TextDim, fontSize = 13.sp,
+                                    DailyZmanim.label(e.key, hebrewZ, e), color = if (weekly) Palette.Warn else Palette.TextDim, fontSize = 13.sp,
                                     modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis, style = bidiStyle()
                                 )
-                                Text(e.time.format(f).lowercase(), color = Palette.Text, fontSize = 13.sp)
+                                Text(
+                                    e.time.format(f).lowercase(), color = if (weekly) Palette.Warn else Palette.Text, fontSize = 13.sp,
+                                    fontWeight = if (weekly) FontWeight.SemiBold else FontWeight.Normal
+                                )
                             }
                         }
-                        Text(
+                        if (zDay != null) Text(
                             listOf(zDay.place, zDay.source).filter { it.isNotBlank() }.joinToString(" \u00B7 "),
                             color = Palette.TextDim, fontSize = 10.sp, modifier = Modifier.padding(top = 4.dp)
                         )
@@ -513,13 +602,17 @@ private fun DayDetails(
                 }
             }
         }
+
+        // ---- holidays
         if (holidays.isNotEmpty()) {
-            SectionLabel("Jewish calendar")
+            Spacer(Modifier.height(8.dp))
             holidays.forEach { h ->
                 Text(itemTitle(h, s.hebrewDateHebrew), color = itemColor(h), fontSize = 14.sp, modifier = Modifier.padding(vertical = 1.dp), style = bidiStyle())
             }
         }
-        Row(verticalAlignment = Alignment.CenterVertically) {
+
+        // ---- events
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 6.dp)) {
             Box(Modifier.weight(1f)) { SectionLabel("Events") }
             TextButton(onClick = onScan) {
                 InviteScanIcon(24.dp)
@@ -534,27 +627,70 @@ private fun DayDetails(
                 color = Palette.TextDim, fontSize = 13.sp
             )
         }
-        events.forEach { ev ->
-            val mine = ev.customId.isNotEmpty()
+        // All-day: filled bars.
+        allDay.forEach { ev ->
+            val c = evColor(ev)
+            Text(
+                ev.title, color = onColor(c), fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                style = bidiStyle(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 2.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(c)
+                    .clickable { onOpen(ev) }
+                    .padding(horizontal = 10.dp, vertical = 7.dp)
+            )
+        }
+        // Timed: time column + coloured bar; past ones dimmed and a "now" line on today.
+        var nowDrawn = !isToday
+        timed.forEach { ev ->
+            val st = ev.startTime()
+            val en = ev.endTime()
+            if (!nowDrawn && st.isAfter(now)) {
+                NowLine()
+                nowDrawn = true
+            }
+            val over = isToday && !en.isAfter(now)
+            val c = evColor(ev)
             Row(
                 Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(8.dp))
-                    .then(if (mine) Modifier.clickable { onEdit(ev.customId) } else Modifier)
-                    .padding(vertical = 3.dp),
-                verticalAlignment = Alignment.CenterVertically
+                    .padding(vertical = 3.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable { onOpen(ev) }
+                    .alpha(if (over) 0.5f else 1f)
+                    .padding(vertical = 4.dp),
+                verticalAlignment = Alignment.Top
             ) {
-                Box(Modifier.width(4.dp).height(30.dp).background(Color(ev.color or 0xFF000000.toInt()), RoundedCornerShape(2.dp)))
+                Column(Modifier.width(64.dp)) {
+                    Text(timeText(st, s.use24h), color = Palette.Text, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    Text(timeText(en, s.use24h), color = Palette.TextDim, fontSize = 12.sp)
+                }
+                Box(Modifier.width(4.dp).height(38.dp).clip(RoundedCornerShape(2.dp)).background(c))
                 Spacer(Modifier.width(8.dp))
                 Column(Modifier.weight(1f)) {
                     Text(
-                        ev.title, color = if (mine) Color(EventStore.RED) else Palette.Text, fontSize = 14.sp, maxLines = 2,
-                        overflow = TextOverflow.Ellipsis, style = bidiStyle()
+                        ev.title, color = if (ev.customId.isNotEmpty()) Color(EventStore.RED) else Palette.Text, fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium, maxLines = 2, overflow = TextOverflow.Ellipsis, style = bidiStyle()
                     )
-                    Text(eventTime(ev, s.use24h) + if (ev.calendarName.isNotBlank()) "  \u00B7  ${ev.calendarName}" else "", color = Palette.TextDim, fontSize = 11.sp, maxLines = 1)
+                    val sub = listOf(ev.location, ev.calendarName).filter { it.isNotBlank() }.joinToString("  \u00B7  ")
+                    if (sub.isNotBlank()) Text(sub, color = Palette.TextDim, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, style = bidiStyle())
+                    if (isToday && !st.isAfter(now) && en.isAfter(now)) {
+                        Text("Happening now", color = Palette.Good, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                    }
                 }
-                if (mine) Text("Edit", color = Palette.Accent, fontSize = 12.sp)
             }
         }
+        if (!nowDrawn && timed.isNotEmpty()) NowLine()
+    }
+}
+
+/** Google Calendar's red "current time" line. */
+@Composable
+private fun NowLine() {
+    Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.size(10.dp).clip(CircleShape).background(Color(0xFFEA4335)))
+        Box(Modifier.weight(1f).height(2.dp).background(Color(0xFFEA4335)))
     }
 }

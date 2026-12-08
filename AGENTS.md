@@ -47,6 +47,7 @@ Roles of `player/`, `kiosk/` and `update/` are summarised from their names and p
 | `ui/Dashboard.kt`, `ui/Panels.kt` | Main screen, clock bar, cards and their placement (month card has the invitation Scan button) |
 | `ui/ZmanimViews.kt` | Zmanim chips/lines/cards and the Zmanim settings section |
 | `ui/Details.kt` | Full-screen weather and big calendar dialogs (day panel with Zmanim toggle and Scan button) |
+| `ui/EventDetail.kt` | Google-Calendar-style event card (`EventDetailDialog`): when, Hebrew date, place, notes, repeat, calendar, Edit/Delete for CamDeck events. Opened from the big calendar's day schedule and the Coming up card |
 | `ui/InviteIcon.kt` | The gold invitation icon (96 px PNG as Base64) and `InviteScanIcon(size)` |
 | `ui/SettingsScreen.kt`, `ui/SettingsComponents.kt`, `ui/WeatherSettings.kt` | Settings; reuse `SettingsCard`, `ChoiceRow`, `SliderRow`, `SwitchRow`, `Hint`, `SectionHeader` |
 | `ui/EventEditor.kt`, `ui/InviteScan.kt` | Event editor (review-before-save), scanner UI with in-app front camera (CameraX) |
@@ -61,6 +62,7 @@ Roles of `player/`, `kiosk/` and `update/` are summarised from their names and p
 - Every on-screen zman is one `ZField` (key, spot, optional custom label), placed in exactly one spot (clock bar, under the camera, card, or off).
 - Zmanim keys are canonical across sources (`alos`, `shma`, `shkiah`, `candles`, `shabbosEnds`, …). `candles` and `shabbosEnds` are *weekly*: the coming one shows all week with its day name. They come from the 8-day preload when the source provides them (Chabad.org does) and fall back to Hebcal's month calendar (which uses `candleMinutes`). The old keys `nextCandles` / `nextHavdalah` are migrated to these.
 - Anything that downloads goes through a Mutex or equivalent so older data never overwrites newer data; failures keep the last good data on screen and say it's stale.
+- Zmanim highlight rule (`nextToHighlight` in `ui/ZmanimViews.kt`): only the first zman still ahead *today*, plus "Shabbos/Yom Tov ends" while Shabbos/Yom Tov is in progress. Weekly times days away are never highlighted. Views read today's zmanim through `DailyZmanim.current()` so the preload covers an offline midnight.
 - Pop-ups use `ReturnWhenIdle` so the camera is never left covered.
 - User-facing text is plain English, short, and says where to find things ("Settings → Zmanim").
 
