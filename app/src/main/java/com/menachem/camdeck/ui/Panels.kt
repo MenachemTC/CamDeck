@@ -11,6 +11,7 @@ import android.widget.TextView
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -45,6 +46,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -577,7 +579,7 @@ fun MonthCalendarCard(s: AppSettings, compact: Boolean, modifier: Modifier) {
         if (s.hebrewDateHebrew) HebrewDate.monthRangeHebrew(shown) else HebrewDate.monthRange(shown)
     }
     // When the clock bar already shows today's date, the month title is repeated information:
-    // hide it while showing the current month. Tap the card for the big view with month arrows.
+    // hide it while showing the current month. Swipe to another month and the title and arrows return.
     var detail by remember { mutableStateOf(false) }
     val dateInClock = s.clockPlacement != ClockPlacement.OFF && s.layout == LayoutMode.SIDE_PANEL
     val slim = s.monthCompactHeader && dateInClock && shown == thisMonth
@@ -585,19 +587,39 @@ fun MonthCalendarCard(s: AppSettings, compact: Boolean, modifier: Modifier) {
     var scanning by remember { mutableStateOf(false) }
     if (detail) CalendarDetailDialog(s) { detail = false }
     if (scanning) InviteScanDialog(today, startWithCamera = true) { scanning = false }
-    // Small camera icon: one tap opens the in-app camera to scan an invitation.
-    // With the title hidden it sits at the end of the weekday row, and every week row keeps an
-    // empty slot of the same width so the days stay lined up under their names.
-    val scanIcon = s.calScanIcon
-    val iconSlot = 26.dp
-    @Composable
-    fun ScanIcon() {
-        Box(
-            Modifier.size(iconSlot).clip(CircleShape).background(Palette.CardHi).clickable { scanning = true },
-            contentAlignment = Alignment.Center
-        ) { Text("\uD83D\uDCF7", fontSize = 13.sp) }
+    // Swipe left/right anywhere on the card to change month.
+    var drag by remember { mutableStateOf(0f) }
+    val swipe = Modifier.pointerInput(Unit) {
+        detectHorizontalDragGestures(
+            onDragStart = { drag = 0f },
+            onDragEnd = {
+                if (drag < -80f) shown = shown.plusMonths(1)
+                if (drag > 80f) shown = shown.minusMonths(1)
+                drag = 0f
+            },
+            onDragCancel = { drag = 0f },
+        ) { change, amount -> change.consume(); drag += amount }
     }
-    PanelCard(modifier.clip(RoundedCornerShape(20.dp)).clickable { detail = true }, padding = if (compact) 8.dp else 12.dp) {
+    // Invitation button: under the day grid on the right, next to the list of upcoming days.
+    @Composable
+    fun ScanButton() {
+        Column(
+            Modifier.padding(start = 6.dp, top = 6.dp).clip(RoundedCornerShape(14.dp)).background(Palette.CardHi)
+                .clickable { scanning = true }.padding(horizontal = 10.dp, vertical = 6.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Text("\uD83D\uDC8C", fontSize = 26.sp, lineHeight = 30.sp)
+            Text("Scan", color = Palette.TextDim, fontSize = 11.sp)
+        }
+    }
+    @Composable
+    fun Bottom() {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
+            Column(Modifier.weight(1f)) { if (s.monthShowList) HolidayList(items, today, s) }
+            if (s.calScanIcon) ScanButton()
+        }
+    }
+    PanelCard(modifier.clip(RoundedCornerShape(20.dp)).clickable { detail = true }.then(swipe), padding = if (compact) 8.dp else 12.dp) {
         if (!slim) Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text(
@@ -606,13 +628,11 @@ fun MonthCalendarCard(s: AppSettings, compact: Boolean, modifier: Modifier) {
                 )
                 Text(hebrewHeader, color = Palette.Accent, fontSize = 12.sp, maxLines = 1)
             }
-            if (scanIcon) ScanIcon()
             NavText("\u2039") { shown = shown.minusMonths(1) }
             if (shown != thisMonth) NavText("Today") { shown = thisMonth }
             NavText("\u203A") { shown = shown.plusMonths(1) }
         }
         if (!slim) Spacer(Modifier.height(4.dp))
-        val sideSlot = slim && scanIcon
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             val order = listOf(DayOfWeek.SUNDAY, DayOfWeek.MONDAY, DayOfWeek.TUESDAY, DayOfWeek.WEDNESDAY,
                 DayOfWeek.THURSDAY, DayOfWeek.FRIDAY, DayOfWeek.SATURDAY)
@@ -623,7 +643,6 @@ fun MonthCalendarCard(s: AppSettings, compact: Boolean, modifier: Modifier) {
                     fontSize = 11.sp, textAlign = TextAlign.Center, modifier = Modifier.weight(1f)
                 )
             }
-            if (sideSlot) ScanIcon()
         }
         // The weeks (and the list of upcoming days) scroll when the card is shorter than they need,
         // for example above/below the camera or with a fixed card height. Rows never shrink below
@@ -646,25 +665,31 @@ fun MonthCalendarCard(s: AppSettings, compact: Boolean, modifier: Modifier) {
                             modifier = Modifier.weight(1f).fillMaxHeight()
                         )
                     }
-                    if (sideSlot) Spacer(Modifier.width(iconSlot))
                 }
             }
-            if (compact && s.monthShowList) HolidayList(items, today, s)
+            if (compact) Bottom()
           }
         }
-        if (!compact && s.monthShowList) HolidayList(items, today, s)
+        if (!compact) Bottom()
     }
 }
 
+/** Month arrows and "Today": big touch targets, not squeezed into the corner. */
 @Composable
 internal fun NavText(label: String, onClick: () -> Unit) {
-    Text(
-        label, color = Palette.TextDim, fontSize = if (label.length == 1) 22.sp else 13.sp,
-        modifier = Modifier
-            .clip(RoundedCornerShape(8.dp))
+    val arrow = label.length == 1
+    Box(
+        Modifier
+            .padding(horizontal = 4.dp)
+            .then(if (arrow) Modifier.size(48.dp) else Modifier.height(40.dp))
+            .clip(RoundedCornerShape(12.dp))
+            .background(Palette.CardHi)
             .clickable { onClick() }
-            .padding(horizontal = 8.dp, vertical = 2.dp)
-    )
+            .padding(horizontal = if (arrow) 0.dp else 12.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(label, color = Palette.Text, fontSize = if (arrow) 30.sp else 14.sp, lineHeight = if (arrow) 30.sp else 16.sp, fontWeight = FontWeight.SemiBold)
+    }
 }
 
 @Composable

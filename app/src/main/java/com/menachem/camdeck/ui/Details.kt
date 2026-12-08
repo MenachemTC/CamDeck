@@ -5,6 +5,7 @@ package com.menachem.camdeck.ui
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -35,6 +36,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -270,6 +272,7 @@ private fun eventTime(ev: CalEvent, use24h: Boolean): String {
 /**
  * Big month view: every cell lists its holidays and events. Tap a day for its details, where
  * events can be added by hand or scanned from an invitation; tap one of your events to edit it.
+ * Swipe left/right on the grid to change month.
  */
 @Composable
 fun CalendarDetailDialog(s: AppSettings, onDismiss: () -> Unit) {
@@ -293,9 +296,11 @@ fun CalendarDetailDialog(s: AppSettings, onDismiss: () -> Unit) {
     val sub = if (hebrew) HebrewDate.monthRangeHebrew(shown) else HebrewDate.monthRange(shown)
 
     DetailDialog(title, sub, onDismiss, actions = {
+        // Big buttons, kept clear of the corner and the Close button.
         NavText("\u2039") { shown = shown.minusMonths(1) }
         if (shown != YearMonth.from(today)) NavText("Today") { shown = YearMonth.from(today); selected = today }
         NavText("\u203A") { shown = shown.plusMonths(1) }
+        Spacer(Modifier.width(24.dp))
     }) {
         Row(Modifier.weight(1f).fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             Column(Modifier.weight(2.4f).fillMaxHeight()) {
@@ -310,8 +315,20 @@ fun CalendarDetailDialog(s: AppSettings, onDismiss: () -> Unit) {
                     }
                 }
                 // Weeks stretch to fill the space but never get shorter than 76 dp; then they scroll.
+                // Swipe left/right to change month.
                 val weeks = cells.size / 7
-                BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+                var drag by remember { mutableStateOf(0f) }
+                BoxWithConstraints(Modifier.weight(1f).fillMaxWidth().pointerInput(Unit) {
+                    detectHorizontalDragGestures(
+                        onDragStart = { drag = 0f },
+                        onDragEnd = {
+                            if (drag < -100f) shown = shown.plusMonths(1)
+                            if (drag > 100f) shown = shown.minusMonths(1)
+                            drag = 0f
+                        },
+                        onDragCancel = { drag = 0f },
+                    ) { change, amount -> change.consume(); drag += amount }
+                }) {
                   val rowH = maxOf(76.dp, maxHeight / weeks)
                   Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
                 cells.chunked(7).forEach { week ->
@@ -438,7 +455,7 @@ private fun DayDetails(
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.weight(1f)) { SectionLabel("Events") }
-            TextButton(onClick = onScan) { Text("\uD83D\uDCF7 Scan") }
+            TextButton(onClick = onScan) { Text("\uD83D\uDC8C Scan") }
             TextButton(onClick = onAdd) { Text("+ Add") }
         }
         if (events.isEmpty()) {
