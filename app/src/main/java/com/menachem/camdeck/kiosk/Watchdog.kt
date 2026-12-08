@@ -45,6 +45,9 @@ object Watchdog {
     }
 
     fun launchMain(context: Context, reason: String) {
+        // After repeated crashes, wait for the crash handler's delayed relaunch instead of reopening
+        // the display every few seconds. A reboot always opens it.
+        if (reason != "boot" && CrashGuard.holdingRelaunch()) return
         try {
             context.startActivity(
                 Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)

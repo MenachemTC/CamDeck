@@ -17,6 +17,7 @@ import com.menachem.camdeck.AppState
 import com.menachem.camdeck.data.AppSettings
 import com.menachem.camdeck.data.OrientationMode
 import com.menachem.camdeck.data.Prefs
+import com.menachem.camdeck.kiosk.CrashGuard
 import com.menachem.camdeck.kiosk.KioskHelper
 import com.menachem.camdeck.kiosk.Watchdog
 import com.menachem.camdeck.util.EventLog
@@ -74,7 +75,8 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         AppState.activityStarted.value = true
-        widgetHost.startListening()
+        // Safe mode after repeated crashes: Android widgets are not loaded at all.
+        if (!CrashGuard.safeMode) widgetHost.startListening()
     }
 
     override fun onResume() {

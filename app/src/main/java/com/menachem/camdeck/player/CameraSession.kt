@@ -46,6 +46,11 @@ data class VideoHealth(
     val dataStillFlowing: Boolean = false,
     /** True after the session switched this camera to software decoding because of repeated freezes. */
     val softwareFallback: Boolean = false,
+    /**
+     * False when the player can't count received bytes (ExoPlayer). Then [dataStillFlowing] means
+     * nothing, and the screen must not claim "no data from the camera".
+     */
+    val dataKnown: Boolean = true,
 )
 
 /**
@@ -109,6 +114,7 @@ class CameraSession(
     private var lastMarkerAt = 0L
     private var lastBytes = Long.MIN_VALUE
     private var lastBytesAt = 0L
+    private var bytesKnown = false        // set once the engine reports a real byte count
 
     // Hardware decoder fallback
     private var hwDecode = camera.decoder != DecoderMode.SOFTWARE
@@ -236,6 +242,7 @@ class CameraSession(
             val frames = player.framesRendered()
             if (frames > 0) frameCounterWorks = true
             val bytes = player.bytesReceived()
+            if (bytes >= 0) bytesKnown = true
             if (bytes >= 0 && bytes != lastBytes) {
                 lastBytes = bytes
                 lastBytesAt = t
@@ -272,6 +279,7 @@ class CameraSession(
             lastFrameWallMs = lastFrameWall,
             dataStillFlowing = !live && flowing,
             softwareFallback = !hwDecode && camera.decoder == DecoderMode.AUTO,
+            dataKnown = bytesKnown,
         )
         if (next != _health.value) _health.value = next
     }
@@ -290,7 +298,10 @@ class CameraSession(
                         val flowing = lastBytes != Long.MIN_VALUE && t - lastBytesAt < 3_000
                         val what = if (noPictureYet) "No picture" else "Picture frozen"
                         val detail = if (flowing) " while data was still arriving" else ""
-                        noteFreeze(flowing)
+                        // ExoPlayer can't count bytes. Then a freeze while the network is up is
+                        // counted as a possible decoder problem too; before, it never was, so the
+                        // automatic switch to software decoding could never happen for Exo cameras.
+                        noteFreeze(if (bytesKnown) flowing else NetworkMonitor.online.value)
                         scheduleRetry("$what for ${(t - since) / 1000}s$detail")
                     } else if (periodicRestartMs > 0 && playingSince > 0 && t - playingSince > periodicRestartMs) {
                         EventLog.log(tag, "Scheduled refresh")
@@ -319,7 +330,8 @@ class CameraSession(
         decoderFreezes++
         if (decoderFreezes >= 2) {
             hwDecode = false
-            EventLog.log(tag, "Picture froze $decoderFreezes times while data kept arriving; switching to software decoding")
+            val why = if (bytesKnown) "while data kept arriving" else "while the network was up"
+            EventLog.log(tag, "Picture froze $decoderFreezes times $why; switching to software decoding")
         }
     }
 
