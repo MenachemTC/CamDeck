@@ -58,6 +58,7 @@ import com.menachem.camdeck.info.HebrewDate
 import com.menachem.camdeck.info.HolidayItem
 import com.menachem.camdeck.info.Weather
 import com.menachem.camdeck.info.WeatherRepository
+import com.menachem.camdeck.util.EventLog
 import java.text.SimpleDateFormat
 import java.time.DayOfWeek
 import java.time.LocalDate
@@ -438,6 +439,25 @@ private fun DayDetails(
 ) {
     val zst by DailyZmanim.state.collectAsState()
     val context = LocalContext.current
+    val hebrewZ = s.zNames == ZNames.HEBREW
+    // Zmanim for the selected day: hidden until asked for; stays open while you tap other days.
+    var showZ by remember { mutableStateOf(false) }
+    var zErr by remember(day) { mutableStateOf("") }
+    var zLoading by remember(day) { mutableStateOf(false) }
+    val zDay = zst.days[day] ?: zst.day?.takeIf { it.date == day }
+    LaunchedEffect(day, showZ) {
+        if (showZ && DailyZmanim.cached(day) == null) {
+            zLoading = true
+            zErr = ""
+            try {
+                DailyZmanim.dayFor(context, Prefs.current, day)
+            } catch (e: Exception) {
+                zErr = e.message ?: e.javaClass.simpleName
+                EventLog.log("Zmanim", "Calendar look-up for $day failed: $zErr")
+            }
+            zLoading = false
+        }
+    }
     Column(
         modifier
             .clip(RoundedCornerShape(16.dp))
@@ -445,8 +465,54 @@ private fun DayDetails(
             .padding(12.dp)
             .verticalScroll(rememberScrollState())
     ) {
-        Text(day.format(DateTimeFormatter.ofPattern("EEEE, MMMM d", Locale.getDefault())), color = Palette.Text, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
-        Text(hebDateText(day, s.hebrewDateHebrew), color = Palette.Accent, fontSize = 15.sp)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(day.format(DateTimeFormatter.ofPattern("EEEE, MMMM d", Locale.getDefault())), color = Palette.Text, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+                Text(hebDateText(day, s.hebrewDateHebrew), color = Palette.Accent, fontSize = 15.sp)
+            }
+            // Small toggle for this day's zmanim.
+            Text(
+                (if (hebrewZ) "\u05D6\u05DE\u05E0\u05D9\u05DD" else "Zmanim") + if (showZ) " \u25B4" else " \u25BE",
+                color = if (showZ) Color(0xFF00131F) else Palette.Accent, fontSize = 13.sp,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(50))
+                    .background(if (showZ) Palette.Accent else Palette.CardHi)
+                    .clickable { showZ = !showZ }
+                    .padding(horizontal = 10.dp, vertical = 5.dp)
+            )
+        }
+        if (showZ) {
+            val f = DateTimeFormatter.ofPattern(if (s.use24h) "HH:mm" else "h:mm a", Locale.US)
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(top = 8.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Palette.CardHi)
+                    .padding(horizontal = 10.dp, vertical = 6.dp)
+            ) {
+                when {
+                    zDay != null && zDay.entries.isNotEmpty() -> {
+                        zDay.entries.forEach { e ->
+                            Row(Modifier.fillMaxWidth().padding(vertical = 1.dp)) {
+                                Text(
+                                    DailyZmanim.label(e.key, hebrewZ, e), color = Palette.TextDim, fontSize = 13.sp,
+                                    modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis, style = bidiStyle()
+                                )
+                                Text(e.time.format(f).lowercase(), color = Palette.Text, fontSize = 13.sp)
+                            }
+                        }
+                        Text(
+                            listOf(zDay.place, zDay.source).filter { it.isNotBlank() }.joinToString(" \u00B7 "),
+                            color = Palette.TextDim, fontSize = 10.sp, modifier = Modifier.padding(top = 4.dp)
+                        )
+                    }
+                    zLoading -> Text("Loading zmanim\u2026", color = Palette.TextDim, fontSize = 13.sp)
+                    zErr.isNotBlank() -> Text("Couldn't load zmanim: $zErr", color = Palette.Warn, fontSize = 13.sp)
+                    else -> Text("No zmanim for this day.", color = Palette.TextDim, fontSize = 13.sp)
+                }
+            }
+        }
         if (holidays.isNotEmpty()) {
             SectionLabel("Jewish calendar")
             holidays.forEach { h ->
@@ -455,7 +521,11 @@ private fun DayDetails(
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.weight(1f)) { SectionLabel("Events") }
-            TextButton(onClick = onScan) { Text("\uD83D\uDC8C Scan") }
+            TextButton(onClick = onScan) {
+                InviteScanIcon(24.dp)
+                Spacer(Modifier.width(4.dp))
+                Text("Scan")
+            }
             TextButton(onClick = onAdd) { Text("+ Add") }
         }
         if (events.isEmpty()) {
@@ -484,19 +554,6 @@ private fun DayDetails(
                     Text(eventTime(ev, s.use24h) + if (ev.calendarName.isNotBlank()) "  \u00B7  ${ev.calendarName}" else "", color = Palette.TextDim, fontSize = 11.sp, maxLines = 1)
                 }
                 if (mine) Text("Edit", color = Palette.Accent, fontSize = 12.sp)
-            }
-        }
-        // Today's zmanim are already loaded; show them all here.
-        val zd = zst.day
-        if (zd != null && zd.date == day && zd.entries.isNotEmpty()) {
-            SectionLabel(if (s.zNames == ZNames.HEBREW) "\u05D6\u05DE\u05E0\u05D9\u05DD" else "Zmanim")
-            val hebrew = s.zNames == ZNames.HEBREW
-            val f = DateTimeFormatter.ofPattern(if (s.use24h) "HH:mm" else "h:mm a", Locale.US)
-            zd.entries.forEach { e ->
-                Row(Modifier.fillMaxWidth().padding(vertical = 1.dp)) {
-                    Text(DailyZmanim.label(e.key, hebrew, e), color = Palette.TextDim, fontSize = 13.sp, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(e.time.format(f).lowercase(), color = Palette.Text, fontSize = 13.sp)
-                }
             }
         }
     }

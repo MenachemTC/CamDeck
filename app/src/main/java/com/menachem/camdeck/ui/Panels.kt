@@ -605,10 +605,10 @@ fun MonthCalendarCard(s: AppSettings, compact: Boolean, modifier: Modifier) {
     fun ScanButton() {
         Column(
             Modifier.padding(start = 6.dp, top = 6.dp).clip(RoundedCornerShape(14.dp)).background(Palette.CardHi)
-                .clickable { scanning = true }.padding(horizontal = 10.dp, vertical = 6.dp),
+                .clickable { scanning = true }.padding(horizontal = 8.dp, vertical = 6.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            Text("\uD83D\uDC8C", fontSize = 26.sp, lineHeight = 30.sp)
+            InviteScanIcon(36.dp)
             Text("Scan", color = Palette.TextDim, fontSize = 11.sp)
         }
     }
