@@ -13,14 +13,21 @@ import com.menachem.camdeck.data.HebChange
 import com.menachem.camdeck.data.Prefs
 import com.menachem.camdeck.data.VisionProvider
 import com.menachem.camdeck.util.EventLog
+import com.menachem.camdeck.util.HttpException
 import com.menachem.camdeck.util.NetUtil
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.net.ConnectException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.time.DayOfWeek
 import java.time.LocalDate
 import java.time.LocalTime
@@ -30,6 +37,7 @@ import java.time.format.TextStyle
 import java.util.Locale
 import java.util.TimeZone
 import java.util.UUID
+import javax.net.ssl.SSLException
 import kotlin.math.max
 
 /**
@@ -41,9 +49,11 @@ import kotlin.math.max
  *    as the clock and month grid), including the evening rule: a Hebrew date begins at night.
  *  - Blurry, glared or cut-off fields come back as null, never guessed.
  *  - The photo is turned upright (EXIF), shrunk, and kept in the app's private files next to the
- *    event, so it survives even if the gallery copy is deleted. The only thing sent anywhere is the
- *    one request to the vision provider the user picked.
- *  - The API key is only put in a request header and is scrubbed from any error text or log line.
+ *    event. The only thing sent anywhere is the one request to the vision provider the user picked.
+ *  - The API key is only put in a request header and is scrubbed from every error and log line.
+ *
+ * Every step is written to the Diagnostics log under [Invite] and kept in [lastLog], so a failed
+ * scan shows exactly where it stopped (network, timeout, wrong model name, bad key, bad answer).
  */
 object InviteScanner {
 
@@ -54,36 +64,163 @@ object InviteScanner {
     private const val STORE_MAX = 2048    // kept on the tablet (fine print stays readable)
     private const val SEND_MAX = 1600     // sent to the model
     private const val JPEG_Q = 85
+    private const val TIMEOUT_MS = 120_000
 
     fun imageDir(context: Context): File = File(context.filesDir, "invites").apply { mkdirs() }
+
+    // ------------------------------------------------------------ logging
+
+    private val _lastLog = MutableStateFlow<List<String>>(emptyList())
+    /** Steps of the most recent scan (or model check), shown when a scan fails. */
+    val lastLog: StateFlow<List<String>> = _lastLog
+    private var started = 0L
+    private var secret = ""
+
+    private fun scrub(text: String, key: String = secret): String = if (key.length >= 6) text.replace(key, "***") else text
+
+    private fun begin(key: String) {
+        secret = key
+        started = System.currentTimeMillis()
+        _lastLog.value = emptyList()
+    }
+
+    private fun step(msg: String) {
+        val clean = scrub(msg)
+        val t = (System.currentTimeMillis() - started) / 100 / 10.0
+        _lastLog.value = _lastLog.value + "+${t}s  $clean"
+        EventLog.log("Invite", clean)
+    }
+
+    private fun modelOf(s: AppSettings) = s.visionModel.trim().ifBlank { s.visionProvider.defaultModel }
+
+    /**
+     * Turns a network or server error into a plain explanation. A wrong model name used to show up
+     * as "couldn't reach", which was misleading.
+     */
+    private fun friendly(e: Throwable, s: AppSettings): String {
+        val p = s.visionProvider.label
+        val m = modelOf(s)
+        return when (e) {
+            is ScanException -> e.message ?: "The scan failed."
+            is HttpException -> when (e.code) {
+                400 -> if (e.reason.contains("key", true)) "$p says the API key isn't valid: ${e.reason}"
+                else "$p rejected the request (400): ${e.reason.ifBlank { "no reason given" }}"
+                401, 403 -> "$p refused the API key (${e.code}). Check the key, and that the API is enabled and billing is set up. ${e.reason}".trim()
+                404 -> "$p has no model called \u201C$m\u201D (404). Tap \u201CCheck key & list models\u201D in Settings and pick one from the list."
+                408, 504 -> "$p took too long to answer (${e.code}). Try again, or a faster model."
+                429 -> "$p says the quota or rate limit is used up (429). Wait a minute, or check billing. ${e.reason}".trim()
+                in 500..599 -> "$p had a server problem (${e.code}) and it didn't clear on a retry. Try again in a few minutes."
+                else -> "$p answered with an error (${e.code}): ${e.reason}"
+            }
+            is SocketTimeoutException -> "No answer from $p within ${TIMEOUT_MS / 1000} seconds. Slow \u201Cthinking\u201D models can take this long; try a faster model (for Gemini: ${VisionProvider.GEMINI.defaultModel})."
+            is UnknownHostException -> "The tablet can't look up $p's server: no internet, or DNS is blocked (a filter such as Techloq/NetFree may block it)."
+            is ConnectException -> "The tablet couldn't connect to $p: the network or a filter refused the connection."
+            is SSLException -> "Secure connection to $p failed (${e.message}). A filtering proxy may be intercepting it."
+            else -> "${e.javaClass.simpleName}: ${e.message ?: "no details"}"
+        }
+    }
 
     // ------------------------------------------------------------ entry point
 
     suspend fun scan(context: Context, uri: Uri, s: AppSettings, defaultDay: LocalDate?): ScanResult {
         val key = s.visionKey.trim()
+        begin(key)
         if (key.isEmpty()) throw ScanException("No API key set. Add one in Settings \u2192 Calendar & events \u2192 Invitation scanner.")
+        step("Scan started: ${s.visionProvider.label}, model ${modelOf(s)}")
         withContext(Dispatchers.IO) { cleanupOrphans(context) }
         val id = UUID.randomUUID().toString()
-        val (stored, sendBytes) = withContext(Dispatchers.IO) { prepareImage(context, uri, id) }
+        val (stored, sendBytes) = try {
+            withContext(Dispatchers.IO) { prepareImage(context, uri, id) }
+        } catch (e: Exception) {
+            step("Photo couldn't be prepared: ${e.message ?: e.javaClass.simpleName}")
+            throw if (e is ScanException) e else ScanException("The photo couldn't be read: ${e.message ?: e.javaClass.simpleName}")
+        }
+        step("Photo ready: ${sendBytes.size / 1024} KB sent, copy kept as ${stored.name}")
         try {
             val text = try {
                 callModel(s, key, sendBytes)
             } catch (e: Exception) {
-                throw ScanException(scrub("Couldn't reach ${s.visionProvider.label}: ${e.message ?: e.javaClass.simpleName}", key))
+                if (e is HttpException && e.body.isNotBlank()) step("Server reply: ${e.body.replace(Regex("\\s+"), " ").take(400)}")
+                val msg = friendly(e, s)
+                step("Failed: $msg")
+                throw ScanException(scrub(msg, key))
             }
-            val json = extractJson(text) ?: throw ScanException("The scanner's answer couldn't be read. Try again, or enter the event by hand.")
+            step("Answer received: ${text.length} characters")
+            val json = extractJson(text)
+            if (json == null) {
+                step("Answer wasn't JSON. Start of answer: ${text.replace(Regex("\\s+"), " ").take(300)}")
+                throw ScanException("The scanner's answer couldn't be read. Try again, or enter the event by hand.")
+            }
             val result = resolve(json, s, defaultDay, id, stored)
-            EventLog.log("Invite", "Scanned with ${s.visionProvider.label}: ${result.review.size} item(s) to check")
+            step("Done: \u201C${result.draft.title}\u201D on ${result.draft.date}, ${result.review.size} item(s) to check")
             return result
         } catch (e: Exception) {
             stored.delete()
+            if (e is ScanException) throw e
             val msg = scrub(e.message ?: e.javaClass.simpleName, key)
-            EventLog.log("Invite", "Scan failed: $msg")
-            throw if (e is ScanException) ScanException(msg) else ScanException(msg)
+            step("Failed: $msg")
+            throw ScanException(msg)
         }
     }
 
-    private fun scrub(text: String, key: String): String = if (key.length >= 6) text.replace(key, "***") else text
+    // ------------------------------------------------------------ checking the key
+
+    /**
+     * Asks the provider which models this key can use, so a wrong model name can be fixed by
+     * tapping one from the list. Returns chat models that can read images, sorted.
+     */
+    suspend fun listModels(s: AppSettings): List<String> {
+        val key = s.visionKey.trim()
+        begin(key)
+        if (key.isEmpty()) throw ScanException("No API key set.")
+        step("Checking key with ${s.visionProvider.label}")
+        return try {
+            val names = when (s.visionProvider) {
+                VisionProvider.OPENAI -> {
+                    val o = JSONObject(NetUtil.httpGet(SCHEME + OPENAI_HOST + "/v1/models", mapOf("Authorization" to "Bearer " + key)))
+                    val a = o.optJSONArray("data") ?: JSONArray()
+                    (0 until a.length()).map { a.getJSONObject(it).optString("id") }
+                        .filter { it.startsWith("gpt-4") || it.startsWith("gpt-5") || it.startsWith("o") || it.contains("vision") }
+                        .filter { !it.contains("audio") && !it.contains("realtime") && !it.contains("transcribe") && !it.contains("tts") && !it.contains("search") }
+                }
+                VisionProvider.GEMINI -> {
+                    val out = mutableListOf<String>()
+                    var token = ""
+                    var pages = 0
+                    do {
+                        val url = SCHEME + GEMINI_HOST + "/v1beta/models?pageSize=200" + if (token.isNotEmpty()) "&pageToken=" + token else ""
+                        val o = JSONObject(NetUtil.httpGet(url, mapOf("x-goog-api-key" to key)))
+                        val a = o.optJSONArray("models") ?: JSONArray()
+                        for (i in 0 until a.length()) {
+                            val m = a.getJSONObject(i)
+                            val methods = m.optJSONArray("supportedGenerationMethods")
+                            val canGenerate = methods != null && (0 until methods.length()).any { methods.optString(it) == "generateContent" }
+                            val name = m.optString("name").removePrefix("models/")
+                            if (canGenerate && name.startsWith("gemini") && !name.contains("embedding") && !name.contains("tts") &&
+                                !name.contains("image-generation") && !name.contains("native-audio")
+                            ) out += name
+                        }
+                        token = o.optString("nextPageToken", "")
+                        pages++
+                    } while (token.isNotEmpty() && pages < 5)
+                    out
+                }
+                VisionProvider.ANTHROPIC -> {
+                    val o = JSONObject(NetUtil.httpGet(SCHEME + ANTHROPIC_HOST + "/v1/models?limit=100",
+                        mapOf("x-api-key" to key, "anthropic-version" to "2023-06-01")))
+                    val a = o.optJSONArray("data") ?: JSONArray()
+                    (0 until a.length()).map { a.getJSONObject(it).optString("id") }.filter { it.startsWith("claude") }
+                }
+            }.distinct().sortedDescending()
+            step("Key works: ${names.size} model(s) available")
+            names
+        } catch (e: Exception) {
+            if (e is HttpException && e.body.isNotBlank()) step("Server reply: ${e.body.replace(Regex("\\s+"), " ").take(400)}")
+            val msg = friendly(e, s)
+            step("Failed: $msg")
+            throw ScanException(scrub(msg, key))
+        }
+    }
 
     // ------------------------------------------------------------ image
 
@@ -109,6 +246,7 @@ object InviteScanner {
         } catch (_: Exception) {
             ExifInterface.ORIENTATION_NORMAL
         }
+        step("Photo read: ${bounds.outWidth}\u00D7${bounds.outHeight}, ${bytes.size / 1024} KB, EXIF orientation $orientation")
         val upright = applyOrientation(decoded, orientation)
 
         val big = scaleDown(upright, STORE_MAX)
@@ -209,14 +347,36 @@ legible: boolean (false if most of the card can't be read)
     private val GEMINI_HOST = listOf("generativelanguage", "googleapis", "com").joinToString(".")
     private val ANTHROPIC_HOST = listOf("api", "anthropic", "com").joinToString(".")
 
+    /** One request, retried once after a short wait when the server is busy (429/5xx) or the connection dropped. */
     private suspend fun callModel(s: AppSettings, key: String, jpeg: ByteArray): String {
+        var attempt = 1
+        while (true) {
+            val t0 = System.currentTimeMillis()
+            step("Sending request (attempt $attempt)\u2026")
+            try {
+                val text = callOnce(s, key, jpeg)
+                step("Reply after ${(System.currentTimeMillis() - t0) / 1000} s")
+                return text
+            } catch (e: Exception) {
+                val secs = (System.currentTimeMillis() - t0) / 1000
+                val what = if (e is HttpException) "HTTP ${e.code} ${e.reason}".trim() else "${e.javaClass.simpleName}: ${e.message}"
+                step("Attempt $attempt failed after $secs s: $what")
+                val retryable = (e is HttpException && (e.code == 429 || e.code >= 500)) ||
+                    (e is java.io.IOException && e !is HttpException && e !is SocketTimeoutException && e !is UnknownHostException)
+                if (attempt >= 2 || !retryable) throw e
+                attempt++
+                delay(4_000)
+            }
+        }
+    }
+
+    private suspend fun callOnce(s: AppSettings, key: String, jpeg: ByteArray): String {
         val b64 = Base64.encodeToString(jpeg, Base64.NO_WRAP)
-        val model = s.visionModel.trim().ifBlank { s.visionProvider.defaultModel }
+        val model = modelOf(s)
         return when (s.visionProvider) {
             VisionProvider.OPENAI -> {
                 val body = JSONObject()
                     .put("model", model)
-                    .put("temperature", 0)
                     .put("response_format", JSONObject().put("type", "json_object"))
                     .put("messages", JSONArray()
                         .put(JSONObject().put("role", "system").put("content", systemPrompt()))
@@ -225,7 +385,7 @@ legible: boolean (false if most of the card can't be read)
                             .put(JSONObject().put("type", "image_url").put("image_url",
                                 JSONObject().put("url", "data:image/jpeg;base64," + b64).put("detail", "high"))))))
                 val res = JSONObject(NetUtil.httpPostJson(SCHEME + OPENAI_HOST + "/v1/chat/completions", body.toString(),
-                    mapOf("Authorization" to "Bearer " + key)))
+                    mapOf("Authorization" to "Bearer " + key), TIMEOUT_MS))
                 res.getJSONArray("choices").getJSONObject(0).getJSONObject("message").optString("content")
             }
             VisionProvider.GEMINI -> {
@@ -234,24 +394,32 @@ legible: boolean (false if most of the card can't be read)
                     .put("contents", JSONArray().put(JSONObject().put("role", "user").put("parts", JSONArray()
                         .put(JSONObject().put("text", userPrompt(s)))
                         .put(JSONObject().put("inline_data", JSONObject().put("mime_type", "image/jpeg").put("data", b64))))))
-                    .put("generationConfig", JSONObject().put("responseMimeType", "application/json").put("temperature", 0))
+                    .put("generationConfig", JSONObject().put("responseMimeType", "application/json"))
                 val url = SCHEME + GEMINI_HOST + "/v1beta/models/" + model + ":generateContent"
-                val res = JSONObject(NetUtil.httpPostJson(url, body.toString(), mapOf("x-goog-api-key" to key)))
-                val parts = res.getJSONArray("candidates").getJSONObject(0).getJSONObject("content").getJSONArray("parts")
-                (0 until parts.length()).joinToString("") { parts.getJSONObject(it).optString("text") }
+                val res = JSONObject(NetUtil.httpPostJson(url, body.toString(), mapOf("x-goog-api-key" to key), TIMEOUT_MS))
+                val cands = res.optJSONArray("candidates")
+                if (cands == null || cands.length() == 0) {
+                    val block = res.optJSONObject("promptFeedback")?.optString("blockReason").orEmpty()
+                    throw ScanException("Gemini returned no answer" + if (block.isNotBlank()) " (blocked: $block)." else ".")
+                }
+                val c0 = cands.getJSONObject(0)
+                val parts = c0.optJSONObject("content")?.optJSONArray("parts")
+                    ?: throw ScanException("Gemini returned an empty answer (finish reason: ${c0.optString("finishReason")}).")
+                (0 until parts.length()).map { parts.getJSONObject(it) }
+                    .filter { !it.optBoolean("thought", false) }
+                    .joinToString("") { it.optString("text") }
             }
             VisionProvider.ANTHROPIC -> {
                 val body = JSONObject()
                     .put("model", model)
                     .put("max_tokens", 2048)
-                    .put("temperature", 0)
                     .put("system", systemPrompt())
                     .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", JSONArray()
                         .put(JSONObject().put("type", "image").put("source",
                             JSONObject().put("type", "base64").put("media_type", "image/jpeg").put("data", b64)))
                         .put(JSONObject().put("type", "text").put("text", userPrompt(s))))))
                 val res = JSONObject(NetUtil.httpPostJson(SCHEME + ANTHROPIC_HOST + "/v1/messages", body.toString(),
-                    mapOf("x-api-key" to key, "anthropic-version" to "2023-06-01")))
+                    mapOf("x-api-key" to key, "anthropic-version" to "2023-06-01"), TIMEOUT_MS))
                 val content = res.getJSONArray("content")
                 (0 until content.length()).map { content.getJSONObject(it) }
                     .filter { it.optString("type") == "text" }.joinToString("") { it.optString("text") }
@@ -370,6 +538,7 @@ legible: boolean (false if most of the card can't be read)
             if (hebDay == null) review += "\u201C$hebRaw\u201D doesn't exist in that year (that month has 29 days): check the date."
             else if (h.year == null) review += "Hebrew year not printed: assumed the coming \u201C$hebRaw\u201D (${fmt(hebDay)})."
         }
+        step("Dates: printed ${civil ?: "none"}, Hebrew \u201C${hebRaw ?: "none"}\u201D \u2192 ${hebDay ?: "none"}, weekday ${weekday ?: "none"}, evening $eveningMarker")
 
         // ---- pick the date. A Hebrew date starts the evening before, so both are possible.
         val date: LocalDate
