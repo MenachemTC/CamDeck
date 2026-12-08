@@ -534,7 +534,7 @@ private fun CalendarSection(activity: MainActivity, s: AppSettings) {
     }
     var editing by remember { mutableStateOf<Pair<CustomEvent?, LocalDate>?>(null) }
 
-    SectionHeader("Calendar & events", "Tap the month card for the big calendar, where you can also add and edit events.")
+    SectionHeader("Calendar & events", "Tap the month card for the big calendar, where you can also add, scan and edit events.")
     SettingsCard {
         ChoiceRow("Month calendar", placementOptions, s.monthPlacement) { v -> Prefs.update { it.copy(monthPlacement = v) } }
         ChoiceRow("Upcoming events list", placementOptions, s.agendaPlacement) { v -> Prefs.update { it.copy(agendaPlacement = v) } }
@@ -577,11 +577,12 @@ private fun CalendarSection(activity: MainActivity, s: AppSettings) {
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column(Modifier.weight(1f)) {
-                    Text(ev.title, color = Color(EventStore.RED), fontSize = 16.sp)
+                    Text(ev.title, color = Color(EventStore.RED), fontSize = 16.sp, style = bidiStyle())
                     val time = ev.start?.let { st -> " \u00B7 " + st.format(timeFmt) } ?: " \u00B7 all day"
                     val rep = if (ev.repeat != Repeat.NONE) " \u00B7 " + ev.repeat.label.lowercase() else ""
                     val backed = if (ev.phoneEventId > 0) " \u00B7 backed up" else " \u00B7 not backed up"
-                    Text(ev.date.format(dateFmt) + time + rep + backed, color = Palette.TextDim, fontSize = 12.sp)
+                    val photo = if (ev.imagePath.isNotBlank()) " \u00B7 \uD83D\uDDBC\uFE0F" else ""
+                    Text(ev.date.format(dateFmt) + time + rep + backed + photo, color = Palette.TextDim, fontSize = 12.sp)
                 }
                 Text("Edit", color = Palette.Accent, fontSize = 14.sp)
             }
@@ -591,7 +592,10 @@ private fun CalendarSection(activity: MainActivity, s: AppSettings) {
             Spacer(Modifier.width(8.dp))
             Text("Add event")
         }
+        if (s.visionKey.isBlank()) Hint("To fill in an event from a photo of an invitation, set up the Invitation scanner below.")
     }
+
+    InviteScannerSettings(s)
 
     SectionHeader("Tablet calendar", "Shows the tablet's own calendars (Samsung, Google\u2026) and stores the backup copies.")
     SettingsCard {
@@ -616,7 +620,7 @@ private fun CalendarSection(activity: MainActivity, s: AppSettings) {
                     EventStore.backupAll(activity, force = true)
                 }
             }
-            Hint("Pick a Google calendar to also have the backup saved online. Changing this makes new copies; remove old ones from the other calendar yourself if you don't want them.")
+            Hint("Pick a Google calendar to also have the backup saved online. Changing this makes new copies; remove old ones from the other calendar yourself if you don't want them. Invitation photos are never copied there.")
             if (backup.isNotBlank()) Hint(backup)
         }
         if (canRead && calendars.isNotEmpty()) {
@@ -633,7 +637,7 @@ private fun CalendarSection(activity: MainActivity, s: AppSettings) {
             }
         }
     }
-    editing?.let { (ev, day) -> EventEditorDialog(ev, day) { editing = null } }
+    editing?.let { (ev, day) -> EventEditorDialog(ev, day, { editing = null }) }
 }
 
 // ---------------------------------------------------------------- Widgets
@@ -726,7 +730,7 @@ private fun KioskSection(activity: MainActivity, s: AppSettings) {
             "Go back to the main screen after no touch for", s.homeReturnSec, 0..600, 15,
             { if (it == 0) "Never" else if (it < 60) "$it s" else if (it % 60 == 0) "${it / 60} min" else "${it / 60} min ${it % 60} s" }
         ) { v -> Prefs.update { it.copy(homeReturnSec = v) } }
-        Hint("Inside CamDeck: closes Settings, the big weather/calendar views and the event editor, and goes back from one enlarged camera to all of them. Settings always get at least 2 minutes.")
+        Hint("Inside CamDeck: closes Settings, the big weather/calendar views and the event editor, and goes back from one enlarged camera to all of them. Settings always get at least 2 minutes. Paused while the camera or photo picker is open for a scan.")
         ThinDivider()
         SwitchRow("Start on boot", "Open CamDeck automatically after the tablet restarts.", s.startOnBoot) { v -> Prefs.update { it.copy(startOnBoot = v) } }
         SwitchRow("Bring CamDeck back if another app stays open", "Outside CamDeck: if the home screen or another app is left open, CamDeck comes back to the front.", s.autoReturn) { v ->
@@ -949,7 +953,7 @@ private fun UpdatesSection(activity: MainActivity, s: AppSettings) {
 @Composable
 private fun DiagnosticsSection(activity: MainActivity) {
     val lines by EventLog.flow.collectAsState()
-    SectionHeader("Diagnostics", "Boots, reconnects, stalls, updates and crashes, newest first. Stream tokens are shortened.")
+    SectionHeader("Diagnostics", "Boots, reconnects, stalls, updates and crashes, newest first. Stream tokens are shortened; API keys are never logged.")
     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         OutlinedButton(onClick = {
             val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, EventLog.asText())
@@ -972,9 +976,9 @@ private fun BackupSection(activity: MainActivity, s: AppSettings) {
     var importText by remember { mutableStateOf("") }
     SectionHeader("Backup", "Save your cameras, layout and added events so a reinstall or a second tablet takes seconds.")
     SettingsCard {
-        Hint("The export includes your stream URLs, camera logins and added events, but not the GitHub token or the Google key. Keep it private.")
+        Hint("The export includes your stream URLs, camera logins and added events, but not the GitHub token or any API key. Invitation photos stay on this tablet and aren't included. Keep it private.")
         OutlinedButton(onClick = {
-            val json = s.copy(widgets = emptyList(), updateToken = "", googleWeatherKey = "").toJson().toString(2)
+            val json = s.copy(widgets = emptyList(), updateToken = "", googleWeatherKey = "", visionKey = "").toJson().toString(2)
             val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, json)
             KioskHelper.openExternal(activity, Intent.createChooser(send, "Export CamDeck settings"))
         }) { Text("Export settings") }
@@ -987,7 +991,12 @@ private fun BackupSection(activity: MainActivity, s: AppSettings) {
         Button(onClick = {
             try {
                 val parsed = AppSettings.fromJson(JSONObject(importText))
-                Prefs.update { cur -> parsed.copy(widgets = cur.widgets, updateToken = cur.updateToken, googleWeatherKey = cur.googleWeatherKey) }
+                Prefs.update { cur ->
+                    parsed.copy(
+                        widgets = cur.widgets, updateToken = cur.updateToken,
+                        googleWeatherKey = cur.googleWeatherKey, visionKey = cur.visionKey
+                    )
+                }
                 importText = ""
                 Toast.makeText(activity, "Settings imported", Toast.LENGTH_SHORT).show()
             } catch (e: Exception) {
@@ -1005,7 +1014,7 @@ private fun AboutSection() {
     SettingsCard {
         Hint("Video: libVLC (VideoLAN, LGPL-2.1) and Media3 ExoPlayer (Google, Apache-2.0), used as published libraries.")
         Hint("Weather: US National Weather Service, Google Weather API, or Open-Meteo.com (CC BY 4.0). Jewish calendar and zmanim: Hebcal.com (CC BY 4.0), Chabad.org zmanim, and Android ICU for Hebrew dates.")
-        Hint("No ads, no analytics. Network traffic: your camera streams, the weather source you chose, Hebcal, Chabad.org (zmanim), and GitHub when checking for updates.")
+        Hint("No ads, no analytics. Network traffic: your camera streams, the weather source you chose, Hebcal, Chabad.org (zmanim), GitHub when checking for updates, and the invitation-scanner service only when you scan.")
     }
     Box(Modifier.fillMaxWidth())
 }
