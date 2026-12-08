@@ -50,6 +50,15 @@ LEAK_PATTERNS = [
     r"brooklyn",
     r"camdeck-kiosk",
     r"BEGIN (RSA |EC |ENCRYPTED )?PRIVATE KEY",
+    # Home location defaults (coordinates and ZIP code).
+    r"\b40\.6\d",
+    r"-73\.9\d",
+    r"zZip: String = \"\d",
+]
+
+# Text that matches a pattern above but is not personal.
+ALLOWED = [
+    r"menachem av",  # the Hebrew month name
 ]
 
 # Plain text replacements applied to every text file, in order.
@@ -59,6 +68,19 @@ REPLACEMENTS = [
     (OLD_PATH, NEW_PATH),
     # No default signing password in the public build: it must come from secrets.
     ('?: "camdeck-kiosk"', '?: ""'),
+    ('"com.menachem"', '"' + NEW_PKG + '"'),
+    ("published tables for Brooklyn", "published tables for New York City"),
+]
+
+# Regular-expression replacements: no home location as the default for new installs.
+REGEX_REPLACEMENTS = [
+    (r'(val weatherPlace: String = )"[^"]*"', r'\1""'),
+    (r'(val weatherLat: Double\? = )-?[0-9.]+', r'\1null'),
+    (r'(val weatherLon: Double\? = )-?[0-9.]+', r'\1null'),
+    (r'(val zZip: String = )"[^"]*"', r'\1""'),
+    (r'(val zCityId: String = )"[^"]*"', r'\1""'),
+    # Hebcal (official, works anywhere) is the public default zmanim source.
+    (r'(val zSource: ZSource = )ZSource\.CHABAD', r'\1ZSource.HEBCAL'),
 ]
 
 problems = []
@@ -96,6 +118,8 @@ def copy_file(src_file, dst_file, transform):
             return
         for a, b in REPLACEMENTS:
             text = text.replace(a, b)
+        for a, b in REGEX_REPLACEMENTS:
+            text = re.sub(a, b, text)
         dst_file.write_text(text, encoding="utf-8", newline="")
     else:
         dst_file.write_bytes(data)
@@ -142,7 +166,7 @@ def main():
 
     # Leak check over every text file.
     pats = [re.compile(p, re.I) for p in LEAK_PATTERNS]
-    allowed = re.compile(re.escape(NEW_REPO), re.I)
+    allowed = re.compile("|".join([re.escape(NEW_REPO)] + ALLOWED), re.I)
     for f in sorted(OUT.rglob("*")):
         if not f.is_file():
             continue

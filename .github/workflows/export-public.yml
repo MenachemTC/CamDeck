@@ -17,7 +17,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
   issues: write
 
 jobs:
@@ -44,6 +44,18 @@ jobs:
         run: |
           gh api licenses/apache-2.0 --jq .body > "$RUNNER_TEMP/public/LICENSE"
           test -s "$RUNNER_TEMP/public/LICENSE"
+
+      - name: Attach the public source as a zip (CamDeck > Releases)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd "$RUNNER_TEMP/public"
+          zip -qr -X "$RUNNER_TEMP/camdeck-public-source.zip" .
+          # A pre-release, so the app's updater (which only looks at the latest full release) ignores it.
+          gh release create "public-source-${{ github.run_number }}" "$RUNNER_TEMP/camdeck-public-source.zip" \
+            --repo "${{ github.repository }}" --prerelease --target "${{ github.sha }}" \
+            --title "Public source zip (export ${{ github.run_number }})" \
+            --notes "Clean public copy: package app.camdeck, no signing key, no personal details, Apache-2.0 LICENSE. Unzip and upload the contents (including the hidden .github folder) to the new repository."
 
       - name: Upload the public tree for review
         uses: actions/upload-artifact@v4
