@@ -547,4 +547,6 @@ fun ZmanimSettings(s: AppSettings) {
             ThinDivider()
         }
     }
+
+    TorahBitsSettings()
 }
