@@ -102,8 +102,8 @@ jobs:
           D1=github; D2=com
           git config --global user.name "github-actions[bot]"
           git config --global user.email "41898282+github-actions[bot]@users.noreply.${D1}.${D2}"
-          HOST="${GITHUB_SERVER_URL#<scrubbed-url-domain>}"
-          REMOTE="<scrubbed-url-domain>"
+          AUTH="x-access-token:${TOKEN}@"
+          REMOTE="${GITHUB_SERVER_URL%%//*}//${AUTH}${GITHUB_SERVER_URL#*//}/${NEW_REPO}.git"
           WORK="$RUNNER_TEMP/pubrepo"
           if git clone --quiet "$REMOTE" "$WORK" 2>/dev/null && git -C "$WORK" rev-parse --verify HEAD >/dev/null 2>&1; then
             find "$WORK" -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
