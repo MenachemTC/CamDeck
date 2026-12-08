@@ -637,6 +637,7 @@ private fun CalendarSection(activity: MainActivity, s: AppSettings) {
             }
         }
     }
+    CalendarSyncSettings(activity)
     editing?.let { (ev, day) -> EventEditorDialog(ev, day, { editing = null }) }
 }
 
@@ -975,6 +976,8 @@ private fun DiagnosticsSection(activity: MainActivity) {
 private fun BackupSection(activity: MainActivity, s: AppSettings) {
     var importText by remember { mutableStateOf("") }
     SectionHeader("Backup", "Save your cameras, layout and added events so a reinstall or a second tablet takes seconds.")
+    AutoBackupSettings(activity)
+    SectionHeader("Copy and paste", "Send the settings as text, or paste them back in.")
     SettingsCard {
         Hint("The export includes your stream URLs, camera logins and added events, but not the GitHub token or any API key. Invitation photos stay on this tablet and aren't included. Keep it private.")
         OutlinedButton(onClick = {
