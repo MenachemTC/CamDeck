@@ -59,6 +59,9 @@ object InviteScanner {
 
     data class ScanResult(val draft: CustomEvent, val review: List<String>)
 
+    /** One model offered in Settings. [detail] is the price or "free" line shown under the name. */
+    data class ModelInfo(val id: String, val name: String, val free: Boolean, val recommended: Boolean, val detail: String)
+
     class ScanException(message: String) : Exception(message)
 
     private const val STORE_MAX = 2048    // kept on the tablet (fine print stays readable)
@@ -106,9 +109,12 @@ object InviteScanner {
                 400 -> if (e.reason.contains("key", true)) "$p says the API key isn't valid: ${e.reason}"
                 else "$p rejected the request (400): ${e.reason.ifBlank { "no reason given" }}"
                 401, 403 -> "$p refused the API key (${e.code}). Check the key, and that the API is enabled and billing is set up. ${e.reason}".trim()
-                404 -> "$p has no model called \u201C$m\u201D (404). Tap \u201CCheck key & list models\u201D in Settings and pick one from the list."
+                402 -> "$p says the account has no credits for \u201C$m\u201D (402). Pick a free model, or add credits. ${e.reason}".trim()
+                404 -> "$p couldn't use \u201C$m\u201D (404): ${e.reason.ifBlank { "no such model" }}. Pick a model from the list in Settings (it must read images)."
                 408, 504 -> "$p took too long to answer (${e.code}). Try again, or a faster model."
-                429 -> "$p says the quota or rate limit is used up (429). Wait a minute, or check billing. ${e.reason}".trim()
+                429 -> ("$p says the quota or rate limit is used up (429). Wait a minute" +
+                    (if (s.visionProvider == VisionProvider.OPENROUTER) ", or pick another free model (free models are shared and often busy)" else ", or check billing") +
+                    ". ${e.reason}").trim()
                 in 500..599 -> "$p had a server problem (${e.code}) and it didn't clear on a retry. Try again in a few minutes."
                 else -> "$p answered with an error (${e.code}): ${e.reason}"
             }
@@ -166,16 +172,23 @@ object InviteScanner {
     // ------------------------------------------------------------ checking the key
 
     /**
-     * Asks the provider which models this key can use, so a wrong model name can be fixed by
-     * tapping one from the list. Returns chat models that can read images, sorted.
+     * Asks the provider which models can be used, so the model can be picked from a list.
+     * OpenRouter's list is public, so it loads even without a key.
      */
-    suspend fun listModels(s: AppSettings): List<String> {
+    suspend fun listModels(s: AppSettings): List<ModelInfo> {
         val key = s.visionKey.trim()
         begin(key)
-        if (key.isEmpty()) throw ScanException("No API key set.")
-        step("Checking key with ${s.visionProvider.label}")
+        if (key.isEmpty() && s.visionProvider != VisionProvider.OPENROUTER) throw ScanException("No API key set.")
+        step("Listing models from ${s.visionProvider.label}")
         return try {
+            if (s.visionProvider == VisionProvider.OPENROUTER) {
+                val list = openRouterModels(key)
+                step("${list.size} image-reading model(s), ${list.count { it.free }} free" +
+                    (list.firstOrNull { it.recommended }?.let { "; recommended: ${it.id}" } ?: ""))
+                return list
+            }
             val names = when (s.visionProvider) {
+                VisionProvider.OPENROUTER -> emptyList()
                 VisionProvider.OPENAI -> {
                     val o = JSONObject(NetUtil.httpGet(SCHEME + OPENAI_HOST + "/v1/models", mapOf("Authorization" to "Bearer " + key)))
                     val a = o.optJSONArray("data") ?: JSONArray()
@@ -213,8 +226,11 @@ object InviteScanner {
                 }
             }.distinct().sortedDescending()
             step("Key works: ${names.size} model(s) available")
-            names
+            val def = s.visionProvider.defaultModel
+            val infos = names.map { ModelInfo(it, it, false, it == def, if (it == def) "CamDeck's default" else "") }
+            infos.sortedByDescending { it.recommended }
         } catch (e: Exception) {
+            if (e is ScanException) throw e
             if (e is HttpException && e.body.isNotBlank()) step("Server reply: ${e.body.replace(Regex("\\s+"), " ").take(400)}")
             val msg = friendly(e, s)
             step("Failed: $msg")
@@ -327,6 +343,7 @@ schedule: array of objects with label (string), time ("HH:MM" or null), raw (str
 venue: string or null (hall, shul or home name as printed)
 address: string or null (street address as printed)
 hosts: string or null (inviting families or parents as printed)
+honorees: array of objects with first_name and last_name (strings or null) for the people the event is for: the bride and groom, the bar/bat mitzvah child, the baby's parents for a bris. Copy names as printed. If a person's family name isn't next to their name but the parents' family name is printed, use it as last_name. Use null for anything not printed.
 phone: string or null
 notes: string or null (other useful lines such as RSVP, dress code, parking, transport, as printed)
 uncertain_fields: array of strings
@@ -346,6 +363,66 @@ legible: boolean (false if most of the card can't be read)
     private val OPENAI_HOST = listOf("api", "openai", "com").joinToString(".")
     private val GEMINI_HOST = listOf("generativelanguage", "googleapis", "com").joinToString(".")
     private val ANTHROPIC_HOST = listOf("api", "anthropic", "com").joinToString(".")
+    private val OPENROUTER_HOST = listOf("openrouter", "ai").joinToString(".")
+
+    /**
+     * Every OpenRouter model that can read images (the list is public; the key is sent when set).
+     * Free ones first, the recommended one at the very top, then paid ones from cheapest.
+     *
+     * "Recommended" is picked by a simple rule, since the free line-up changes often: model
+     * families that read printed Hebrew and English well (Gemini, Qwen VL, Llama 4, Mistral Small,
+     * Gemma 3), newer versions and bigger context first.
+     */
+    private suspend fun openRouterModels(key: String): List<ModelInfo> {
+        val headers = if (key.isNotEmpty()) mapOf("Authorization" to "Bearer " + key) else emptyMap()
+        val o = JSONObject(NetUtil.httpGet(SCHEME + OPENROUTER_HOST + "/api/v1/models", headers))
+        val a = o.optJSONArray("data") ?: JSONArray()
+        data class Raw(val id: String, val name: String, val free: Boolean, val promptPrice: Double, val ctx: Int)
+        val raws = mutableListOf<Raw>()
+        for (i in 0 until a.length()) {
+            val m = a.optJSONObject(i) ?: continue
+            val id = m.optString("id")
+            val arch = m.optJSONObject("architecture")
+            val inputs = arch?.optJSONArray("input_modalities")
+            val outputs = arch?.optJSONArray("output_modalities")
+            val readsImages = if (inputs != null) (0 until inputs.length()).any { inputs.optString(it) == "image" }
+            else arch?.optString("modality").orEmpty().contains("image")
+            val writesText = outputs == null || (0 until outputs.length()).any { outputs.optString(it) == "text" }
+            if (!readsImages || !writesText || id.isBlank()) continue
+            val pr = m.optJSONObject("pricing")
+            fun price(k: String) = pr?.optString(k, "0")?.toDoubleOrNull() ?: 0.0
+            val free = id.endsWith(":free") || (pr != null && price("prompt") == 0.0 && price("completion") == 0.0 && price("image") == 0.0 && price("request") == 0.0)
+            raws += Raw(id, m.optString("name").ifBlank { id }, free, price("prompt"), m.optInt("context_length", 0))
+        }
+        fun score(r: Raw): Double {
+            val t = r.id.lowercase(Locale.ROOT)
+            var sc = 0.0
+            when {
+                "gemini" in t -> sc += 100
+                "qwen" in t && "vl" in t -> sc += 85
+                "llama-4" in t -> sc += 80
+                "mistral-small" in t || "pixtral" in t -> sc += 70
+                "kimi" in t && "vl" in t -> sc += 65
+                "gemma-3" in t || "gemma-4" in t -> sc += 60
+                "vision" in t || "vl" in t -> sc += 40
+            }
+            if ("flash" in t || "maverick" in t || "27b" in t || "72b" in t) sc += 5
+            if ("lite" in t || "nano" in t || "mini" in t || "3b" in t || "4b" in t) sc -= 10
+            val ver = Regex("""(\d+(?:\.\d+)?)""").findAll(t).mapNotNull { it.value.toDoubleOrNull() }.filter { it < 10 }.maxOrNull() ?: 0.0
+            sc += ver * 3
+            sc += minOf(r.ctx / 100_000, 10)
+            return sc
+        }
+        val best = raws.filter { it.free }.maxByOrNull { score(it) }?.id
+        val free = raws.filter { it.free }.sortedWith(compareByDescending<Raw> { it.id == best }.thenByDescending { score(it) })
+        val paid = raws.filter { !it.free }.sortedBy { it.promptPrice }
+        return (free + paid).map { r ->
+            ModelInfo(
+                id = r.id, name = r.name, free = r.free, recommended = r.id == best,
+                detail = if (r.free) "Free (shared, rate-limited)" else String.format(Locale.US, "\$%.2f per million input tokens", r.promptPrice * 1_000_000),
+            )
+        }
+    }
 
     /** One request, retried once after a short wait when the server is busy (429/5xx) or the connection dropped. */
     private suspend fun callModel(s: AppSettings, key: String, jpeg: ByteArray): String {
@@ -408,6 +485,30 @@ legible: boolean (false if most of the card can't be read)
                 (0 until parts.length()).map { parts.getJSONObject(it) }
                     .filter { !it.optBoolean("thought", false) }
                     .joinToString("") { it.optString("text") }
+            }
+            VisionProvider.OPENROUTER -> {
+                // OpenAI-style request. No response_format: not every model behind OpenRouter
+                // supports it, and the answer is pulled out of plain text anyway.
+                val body = JSONObject()
+                    .put("model", model)
+                    .put("max_tokens", 2048)
+                    .put("messages", JSONArray()
+                        .put(JSONObject().put("role", "system").put("content", systemPrompt()))
+                        .put(JSONObject().put("role", "user").put("content", JSONArray()
+                            .put(JSONObject().put("type", "text").put("text", userPrompt(s)))
+                            .put(JSONObject().put("type", "image_url").put("image_url",
+                                JSONObject().put("url", "data:image/jpeg;base64," + b64))))))
+                val res = JSONObject(NetUtil.httpPostJson(SCHEME + OPENROUTER_HOST + "/api/v1/chat/completions", body.toString(),
+                    mapOf("Authorization" to "Bearer " + key, "X-Title" to "CamDeck"), TIMEOUT_MS))
+                // OpenRouter can answer 200 with an error object (for example when a free model is overloaded).
+                res.optJSONObject("error")?.let { err ->
+                    throw HttpException(err.optInt("code", 502), err.optString("message"), err.toString().take(600))
+                }
+                val choice = res.optJSONArray("choices")?.optJSONObject(0)
+                    ?: throw ScanException("OpenRouter returned no answer.")
+                choice.optJSONObject("message")?.optString("content").orEmpty().ifBlank {
+                    throw ScanException("OpenRouter returned an empty answer (finish reason: ${choice.optString("finish_reason")}).")
+                }
             }
             VisionProvider.ANTHROPIC -> {
                 val body = JSONObject()
@@ -492,6 +593,33 @@ legible: boolean (false if most of the card can't be read)
         }
     }
 
+    /**
+     * Title with last name first: "חתונה: כהן משה & לוי שרה" / "Wedding: Cohen Moshe & Levi Sarah".
+     * The label is in Hebrew when the names are. Null when no names were read.
+     */
+    private fun titleFromHonorees(type: String?, arr: JSONArray?): String? {
+        if (arr == null || arr.length() == 0) return null
+        val people = (0 until arr.length()).mapNotNull { i ->
+            val p = arr.optJSONObject(i) ?: return@mapNotNull null
+            val last = p.str("last_name")
+            val first = p.str("first_name")
+            listOfNotNull(last, first).joinToString(" ").ifBlank { null }
+        }.distinct()
+        if (people.isEmpty()) return null
+        val hebrew = people.any { n -> n.any { it in '\u05D0'..'\u05EA' } }
+        val label = when (type?.lowercase(Locale.ROOT)) {
+            "wedding" -> if (hebrew) "\u05D7\u05EA\u05D5\u05E0\u05D4" else "Wedding"
+            "bar_mitzvah" -> if (hebrew) "\u05D1\u05E8 \u05DE\u05E6\u05D5\u05D4" else "Bar Mitzvah"
+            "bat_mitzvah" -> if (hebrew) "\u05D1\u05EA \u05DE\u05E6\u05D5\u05D4" else "Bat Mitzvah"
+            "bris" -> if (hebrew) "\u05D1\u05E8\u05D9\u05EA" else "Bris"
+            "sheva_brachos" -> if (hebrew) "\u05E9\u05D1\u05E2 \u05D1\u05E8\u05DB\u05D5\u05EA" else "Sheva Brachos"
+            "engagement" -> if (hebrew) "\u05D0\u05D9\u05E8\u05D5\u05E1\u05D9\u05DF" else "Engagement"
+            else -> null
+        }
+        val names = people.joinToString(" & ")
+        return if (label != null) "$label: $names" else names
+    }
+
     fun resolve(o: JSONObject, s: AppSettings, defaultDay: LocalDate?, id: String, image: File?): ScanResult {
         val review = mutableListOf<String>()
         val today = LocalDate.now()
@@ -502,7 +630,9 @@ legible: boolean (false if most of the card can't be read)
         if (unsure.isNotEmpty()) review += "The scanner wasn't sure about: " + unsure.joinToString(", ") { it.replace('_', ' ') } + "."
 
         val type = o.str("event_type")
-        val title = o.str("title") ?: type?.replace('_', ' ')?.replaceFirstChar { it.uppercase() }
+        val modelTitle = o.str("title")
+        val namesTitle = if (s.inviteLastFirst) titleFromHonorees(type, o.optJSONArray("honorees")) else null
+        val title = namesTitle ?: modelTitle ?: type?.replace('_', ' ')?.replaceFirstChar { it.uppercase() }
         if (title == null) review += "No title found: add one."
         val hebRaw = o.str("hebrew_date_raw")
         val weekdayRaw = o.str("weekday_raw")
@@ -614,6 +744,7 @@ legible: boolean (false if most of the card can't be read)
         o.str("hosts")?.let { lines += it }
         o.str("phone")?.let { lines += "\u260E " + it }
         o.str("notes")?.let { lines += it }
+        if (namesTitle != null && modelTitle != null && modelTitle != namesTitle) lines += modelTitle
         lines += "(From a scanned invitation)"
 
         val location = listOfNotNull(o.str("venue"), o.str("address")).joinToString(", ")
