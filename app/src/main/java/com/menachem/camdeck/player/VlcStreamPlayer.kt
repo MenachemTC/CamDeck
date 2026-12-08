@@ -5,6 +5,7 @@ import android.net.Uri
 import android.view.View
 import com.menachem.camdeck.data.CameraConfig
 import com.menachem.camdeck.data.ScaleMode
+import com.menachem.camdeck.util.NetUtil
 import org.videolan.libvlc.LibVLC
 import org.videolan.libvlc.Media
 import org.videolan.libvlc.MediaPlayer
@@ -104,7 +105,8 @@ class VlcStreamPlayer(context: Context, private val cfg: CameraConfig) : StreamP
             runCtl {
                 if (released) return@runCtl
                 try { mediaPlayer.stop() } catch (_: Exception) {}
-                val media = Media(libVlc, Uri.parse(url))
+                // Camera login (Settings -> camera -> Username / Password) goes into the address.
+                val media = Media(libVlc, Uri.parse(NetUtil.withCredentials(url, cfg.username, cfg.password)))
                 media.setHWDecoderEnabled(hwDecode, false)
                 media.addOption(":network-caching=${cfg.latencyMs}")
                 if (cfg.tcp) media.addOption(":rtsp-tcp")

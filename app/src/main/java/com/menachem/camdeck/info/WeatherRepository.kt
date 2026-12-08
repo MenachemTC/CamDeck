@@ -2,6 +2,7 @@ package com.menachem.camdeck.info
 
 import com.menachem.camdeck.data.AppSettings
 import com.menachem.camdeck.data.Prefs
+import com.menachem.camdeck.data.WeatherSource
 import com.menachem.camdeck.util.EventLog
 import com.menachem.camdeck.util.NetUtil
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -9,8 +10,11 @@ import kotlinx.coroutines.flow.StateFlow
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
+import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalDateTime
+import java.time.OffsetDateTime
+import java.time.ZoneId
 import java.util.Locale
 
 data class DayForecast(
@@ -19,7 +23,7 @@ data class DayForecast(
     val max: Double,
     val min: Double,
     val precipPct: Int,
-    val precipAmount: Double = 0.0,     // mm, or inches when fahrenheit
+    val precipAmount: Double = 0.0,     // mm, or inches when fahrenheit; -1 = source gives no amounts
     val uvMax: Double = 0.0,
     val windMax: Double = 0.0,
     val sunrise: LocalDateTime? = null,
@@ -48,18 +52,30 @@ data class Weather(
     val sunset: LocalDateTime?,
     val fahrenheit: Boolean,
     val fetchedAt: Long,
+    val condText: String = "",     // the source's own wording for "now", when it has one
+    val source: String = "Open-Meteo",
 )
 
 data class Place(val name: String, val detail: String, val lat: Double, val lon: Double)
 
 /**
- * Weather from Open-Meteo: free, no API key, no ads, no tracking.
- * Data by Open-Meteo.com (CC BY 4.0).
+ * Weather from one of three sources (Settings \u2192 Weather):
+ *  - Open-Meteo: free, no key, worldwide, model data (CC BY 4.0).
+ *  - US National Weather Service (weather.gov): free, no key, US only. The forecasters' own forecast.
+ *  - Google Weather API: needs an API key with billing enabled; 10,000 calls a month are free.
+ * If the chosen source fails, Open-Meteo is used and the detail view says so.
+ *
+ * Every source is turned into the same Weather object, then cleaned up the same way: a rain or
+ * snow icon is only kept when rain is actually likely (see [clean]).
+ *
  * Host names are assembled from parts so upload tools can't rewrite them.
  */
 object WeatherRepository {
     private val FORECAST_HOST = listOf("api", "open-meteo", "com").joinToString(".")
     private val GEO_HOST = listOf("geocoding-api", "open-meteo", "com").joinToString(".")
+    private val NWS_HOST = listOf("api", "weather", "gov").joinToString(".")
+    private val GOOGLE_HOST = listOf("weather", "googleapis", "com").joinToString(".")
+    private const val UA = "CamDeck/1.0 (personal home display)"
 
     private val _state = MutableStateFlow<Weather?>(null)
     val state: StateFlow<Weather?> = _state
@@ -73,7 +89,10 @@ object WeatherRepository {
         val raw = Prefs.getCache("weather") ?: return
         try {
             val o = JSONObject(raw)
-            _state.value = parse(JSONObject(o.getString("body")), o.getBoolean("f"), o.getLong("t"))
+            // Only Open-Meteo replies are cached as raw text; others are re-fetched at start.
+            if (o.optString("src", "om") == "om") {
+                _state.value = clean(parse(JSONObject(o.getString("body")), o.getBoolean("f"), o.getLong("t")))
+            }
         } catch (_: Exception) {
         }
     }
@@ -82,6 +101,37 @@ object WeatherRepository {
         loadCache()
         val lat = s.weatherLat ?: return
         val lon = s.weatherLon ?: return
+        val now = System.currentTimeMillis()
+        val primary = try {
+            when (s.weatherSource) {
+                WeatherSource.OPEN_METEO -> fetchOpenMeteo(s, lat, lon, now)
+                WeatherSource.NWS -> fetchNws(s, lat, lon, now)
+                WeatherSource.GOOGLE -> {
+                    if (s.googleWeatherKey.isBlank()) throw IllegalStateException("no API key set")
+                    fetchGoogle(s, lat, lon, now)
+                }
+            }
+        } catch (e: Exception) {
+            EventLog.log("Weather", "${s.weatherSource.short} failed: ${e.message}")
+            if (s.weatherSource == WeatherSource.OPEN_METEO) {
+                _error.value = e.message ?: "Weather unavailable"
+                return
+            }
+            try {
+                fetchOpenMeteo(s, lat, lon, now).copy(source = "Open-Meteo (${s.weatherSource.short} failed: ${e.message})")
+            } catch (e2: Exception) {
+                _error.value = e2.message ?: "Weather unavailable"
+                EventLog.log("Weather", "Open-Meteo fallback failed: ${e2.message}")
+                return
+            }
+        }
+        _state.value = clean(primary)
+        _error.value = null
+    }
+
+    // ---------------------------------------------------------------- Open-Meteo
+
+    private suspend fun fetchOpenMeteo(s: AppSettings, lat: Double, lon: Double, now: Long): Weather {
         val unit = if (s.fahrenheit) "&temperature_unit=fahrenheit&wind_speed_unit=mph&precipitation_unit=inch" else "&wind_speed_unit=kmh"
         val url = "https://" + FORECAST_HOST + "/v1/forecast" +
             "?latitude=${fmt(lat)}&longitude=${fmt(lon)}" +
@@ -90,16 +140,216 @@ object WeatherRepository {
             "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,precipitation_sum," +
             "uv_index_max,wind_speed_10m_max,sunrise,sunset" +
             "&timezone=auto&forecast_days=10$unit"
-        try {
-            val body = NetUtil.httpGet(url)
-            val now = System.currentTimeMillis()
-            _state.value = parse(JSONObject(body), s.fahrenheit, now)
-            _error.value = null
-            Prefs.putCache("weather", JSONObject().put("body", body).put("f", s.fahrenheit).put("t", now).toString())
-        } catch (e: Exception) {
-            _error.value = e.message ?: "Weather unavailable"
-            EventLog.log("Weather", "Refresh failed: ${e.message}")
+        val body = NetUtil.httpGet(url)
+        val w = parse(JSONObject(body), s.fahrenheit, now)
+        Prefs.putCache("weather", JSONObject().put("src", "om").put("body", body).put("f", s.fahrenheit).put("t", now).toString())
+        return w
+    }
+
+    // ---------------------------------------------------------------- National Weather Service
+
+    private suspend fun fetchNws(s: AppSettings, lat: Double, lon: Double, now: Long): Weather {
+        val headers = mapOf("User-Agent" to UA, "Accept" to "application/geo+json")
+        val points = JSONObject(NetUtil.httpGet("<scrubbed-url-domain>(Locale.US, "%.4f,%.4f", lat, lon)}", headers))
+        val props = points.getJSONObject("properties")
+        val hourlyUrl = props.getString("forecastHourly")
+        val dailyUrl = props.getString("forecast")
+        val units = if (s.fahrenheit) "us" else "si"
+        val hourly = JSONObject(NetUtil.httpGet("$hourlyUrl?units=$units", headers)).getJSONObject("properties").getJSONArray("periods")
+        val daily = JSONObject(NetUtil.httpGet("$dailyUrl?units=$units", headers)).getJSONObject("properties").getJSONArray("periods")
+        val zone = ZoneId.systemDefault()
+
+        val hours = mutableListOf<HourForecast>()
+        val humidity = hourly.optJSONObject(0)?.optJSONObject("relativeHumidity")?.optInt("value", 0) ?: 0
+        for (i in 0 until hourly.length()) {
+            val p = hourly.getJSONObject(i)
+            val t = OffsetDateTime.parse(p.getString("startTime")).atZoneSameInstant(zone).toLocalDateTime()
+            val pct = p.optJSONObject("probabilityOfPrecipitation")?.let { if (it.isNull("value")) 0 else it.optInt("value") } ?: 0
+            hours += HourForecast(t, nwsCode(p.optString("shortForecast")), p.optDouble("temperature"), pct, p.optBoolean("isDaytime", true), -1.0)
+            if (hours.size >= 72) break
         }
+        // Daily periods come as day / night pairs ("Tonight" first in the evening).
+        val byDate = linkedMapOf<LocalDate, MutableList<JSONObject>>()
+        for (i in 0 until daily.length()) {
+            val p = daily.getJSONObject(i)
+            val d = OffsetDateTime.parse(p.getString("startTime")).atZoneSameInstant(zone).toLocalDate()
+            byDate.getOrPut(d) { mutableListOf() } += p
+        }
+        val days = byDate.map { (d, ps) ->
+            val day = ps.firstOrNull { it.optBoolean("isDaytime") }
+            val night = ps.firstOrNull { !it.optBoolean("isDaytime") }
+            val main = day ?: night!!
+            val pct = ps.maxOf { p -> p.optJSONObject("probabilityOfPrecipitation")?.let { if (it.isNull("value")) 0 else it.optInt("value") } ?: 0 }
+            // Today after dark only has "Tonight": use the hourly temperatures still to come for the high.
+            val hoursToday = hours.filter { it.time.toLocalDate() == d }.map { it.temp }
+            val max = day?.optDouble("temperature") ?: hoursToday.maxOrNull() ?: main.optDouble("temperature")
+            val min = night?.optDouble("temperature") ?: hoursToday.minOrNull() ?: main.optDouble("temperature")
+            DayForecast(d, nwsCode(main.optString("shortForecast")), max, min, pct, -1.0)
+        }
+        val first = hours.firstOrNull()
+        val windText = hourly.optJSONObject(0)?.optString("windSpeed").orEmpty()
+        val wind = Regex("""\d+""").findAll(windText).map { it.value.toDouble() }.maxOrNull() ?: 0.0
+        // NWS has no sunrise/sunset: take them from today's zmanim when loaded.
+        val z = DailyZmanim.state.value.day?.takeIf { it.date == LocalDate.now() }
+        return Weather(
+            temp = first?.temp ?: 0.0,
+            feelsLike = first?.temp ?: 0.0,
+            code = first?.code ?: 3,
+            isDay = first?.isDay ?: true,
+            wind = wind,
+            humidity = humidity,
+            hours = hours,
+            days = days,
+            sunrise = z?.entries?.firstOrNull { it.key == "netz" }?.time,
+            sunset = z?.entries?.firstOrNull { it.key == "shkiah" }?.time,
+            fahrenheit = s.fahrenheit,
+            fetchedAt = now,
+            condText = hourly.optJSONObject(0)?.optString("shortForecast").orEmpty(),
+            source = "US National Weather Service",
+        )
+    }
+
+    /** NWS short forecast text ("Chance Light Rain", "Mostly Sunny") -> WMO weather code. */
+    private fun nwsCode(text: String): Int {
+        val t = text.lowercase(Locale.US)
+        return when {
+            "thunder" in t -> 95
+            "freezing" in t || "sleet" in t -> 66
+            "snow" in t || "flurr" in t -> if ("light" in t || "chance" in t) 71 else 73
+            "drizzle" in t -> 53
+            "showers" in t -> if ("heavy" in t) 82 else 80
+            "rain" in t -> when {
+                "heavy" in t -> 65
+                "light" in t || "chance" in t || "slight" in t -> 61
+                else -> 63
+            }
+            "fog" in t || "haze" in t || "smoke" in t -> 45
+            "mostly cloudy" in t || "considerable cloud" in t -> 3
+            "partly" in t -> 2
+            "mostly sunny" in t || "mostly clear" in t -> 1
+            "cloudy" in t || "overcast" in t -> 3
+            "sunny" in t || "clear" in t || "fair" in t -> 0
+            else -> 2
+        }
+    }
+
+    // ---------------------------------------------------------------- Google Weather API
+
+    private suspend fun fetchGoogle(s: AppSettings, lat: Double, lon: Double, now: Long): Weather {
+        val base = "<scrubbed-url-domain>"
+        val q = "key=" + URLEncoder.encode(s.googleWeatherKey.trim(), "UTF-8") +
+            "&location.latitude=${fmt(lat)}&location.longitude=${fmt(lon)}" +
+            "&unitsSystem=" + (if (s.fahrenheit) "IMPERIAL" else "METRIC")
+        val zone = ZoneId.systemDefault()
+        fun local(ts: String?): LocalDateTime? =
+            try { if (ts.isNullOrBlank()) null else Instant.parse(ts).atZone(zone).toLocalDateTime() } catch (_: Exception) { null }
+
+        val cur = JSONObject(NetUtil.httpGet("$base/currentConditions:lookup?$q"))
+        // 24 hours (one page = one billable call). 3 calls per refresh, every 20 minutes, is about
+        // 6,500 calls a month: inside the 10,000 free.
+        val hours = mutableListOf<HourForecast>()
+        val ho = JSONObject(NetUtil.httpGet("$base/forecast/hours:lookup?$q&hours=24&pageSize=24"))
+        val arr = ho.optJSONArray("forecastHours") ?: JSONArray()
+        for (i in 0 until arr.length()) {
+            val h = arr.getJSONObject(i)
+            val t = local(h.optJSONObject("interval")?.optString("startTime")) ?: continue
+            val pr = h.optJSONObject("precipitation")
+            hours += HourForecast(
+                t, googleCode(h.optJSONObject("weatherCondition")?.optString("type").orEmpty()),
+                h.optJSONObject("temperature")?.optDouble("degrees") ?: 0.0,
+                pr?.optJSONObject("probability")?.optInt("percent", 0) ?: 0,
+                h.optBoolean("isDaytime", true),
+                pr?.optJSONObject("qpf")?.optDouble("quantity", 0.0) ?: 0.0,
+            )
+        }
+        val dObj = JSONObject(NetUtil.httpGet("$base/forecast/days:lookup?$q&days=10&pageSize=10"))
+        val dArr = dObj.optJSONArray("forecastDays") ?: JSONArray()
+        val days = mutableListOf<DayForecast>()
+        for (i in 0 until dArr.length()) {
+            val d = dArr.getJSONObject(i)
+            val dd = d.optJSONObject("displayDate") ?: continue
+            val date = LocalDate.of(dd.optInt("year"), dd.optInt("month"), dd.optInt("day"))
+            val dayPart = d.optJSONObject("daytimeForecast")
+            val nightPart = d.optJSONObject("nighttimeForecast")
+            val sun = d.optJSONObject("sunEvents")
+            days += DayForecast(
+                date = date,
+                code = googleCode((dayPart ?: nightPart)?.optJSONObject("weatherCondition")?.optString("type").orEmpty()),
+                max = d.optJSONObject("maxTemperature")?.optDouble("degrees") ?: 0.0,
+                min = d.optJSONObject("minTemperature")?.optDouble("degrees") ?: 0.0,
+                precipPct = maxOf(gPct(dayPart), gPct(nightPart)),
+                precipAmount = gQpf(dayPart) + gQpf(nightPart),
+                uvMax = (dayPart?.optInt("uvIndex", 0) ?: 0).toDouble(),
+                windMax = dayPart?.optJSONObject("wind")?.optJSONObject("gust")?.optDouble("value", 0.0) ?: 0.0,
+                sunrise = local(sun?.optString("sunriseTime")),
+                sunset = local(sun?.optString("sunsetTime")),
+            )
+        }
+        val today = days.firstOrNull { it.date == LocalDate.now() }
+        return Weather(
+            temp = cur.optJSONObject("temperature")?.optDouble("degrees") ?: 0.0,
+            feelsLike = cur.optJSONObject("feelsLikeTemperature")?.optDouble("degrees") ?: 0.0,
+            code = googleCode(cur.optJSONObject("weatherCondition")?.optString("type").orEmpty()),
+            isDay = cur.optBoolean("isDaytime", true),
+            wind = cur.optJSONObject("wind")?.optJSONObject("speed")?.optDouble("value", 0.0) ?: 0.0,
+            humidity = cur.optInt("relativeHumidity", 0),
+            hours = hours,
+            days = days,
+            sunrise = today?.sunrise,
+            sunset = today?.sunset,
+            fahrenheit = s.fahrenheit,
+            fetchedAt = now,
+            condText = cur.optJSONObject("weatherCondition")?.optJSONObject("description")?.optString("text").orEmpty(),
+            source = "Google",
+        )
+    }
+
+    private fun gPct(p: JSONObject?): Int = p?.optJSONObject("precipitation")?.optJSONObject("probability")?.optInt("percent", 0) ?: 0
+
+    private fun gQpf(p: JSONObject?): Double = p?.optJSONObject("precipitation")?.optJSONObject("qpf")?.optDouble("quantity", 0.0) ?: 0.0
+
+    /** Google condition type ("MOSTLY_CLOUDY", "LIGHT_RAIN"...) -> WMO weather code. */
+    private fun googleCode(type: String): Int {
+        val t = type.uppercase(Locale.US)
+        return when {
+            "THUNDER" in t -> 95
+            "HAIL" in t -> 96
+            "FREEZING" in t || "SLEET" in t || "ICE" in t -> 66
+            "SNOW" in t -> if ("LIGHT" in t || "CHANCE" in t || "SCATTERED" in t) 71 else if ("HEAVY" in t) 75 else 73
+            "SHOWER" in t -> if ("HEAVY" in t) 82 else 80
+            "RAIN" in t -> if ("HEAVY" in t) 65 else if ("LIGHT" in t || "CHANCE" in t || "SCATTERED" in t) 61 else 63
+            "DRIZZLE" in t -> 53
+            "FOG" in t || "HAZE" in t -> 45
+            t == "CLEAR" -> 0
+            t == "MOSTLY_CLEAR" -> 1
+            t == "PARTLY_CLOUDY" -> 2
+            "CLOUDY" in t -> 3
+            else -> 2
+        }
+    }
+
+    // ---------------------------------------------------------------- shared clean-up
+
+    private fun isWet(code: Int) = code in 51..67 || code in 71..86 || code in 95..99
+
+    /**
+     * Weather models often mark a whole day (or hour) as "rain" for a trace that never reaches the
+     * ground. A rain/snow icon is kept only when [rainWorthShowing]; otherwise it becomes cloudy.
+     * "Now" is checked against the next two hours, and today against the hours still to come.
+     */
+    private fun clean(w: Weather): Weather {
+        val hours = w.hours.map { h -> if (isWet(h.code) && !rainWorthShowing(h.precipPct, h.precipAmount, w.fahrenheit)) h.copy(code = 3) else h }
+        val wh = w.copy(hours = hours)
+        val days = w.days.map { d ->
+            val today = d.date == LocalDate.now()
+            val pct = if (today) rainChanceAhead(wh, 24) else d.precipPct
+            val amt = if (today) rainAmountAhead(wh, 24) else d.precipAmount
+            if (isWet(d.code) && !rainWorthShowing(pct, amt, w.fahrenheit)) d.copy(code = 3) else d
+        }
+        val nowPct = rainChanceAhead(wh, 2)
+        val nowAmt = rainAmountAhead(wh, 2)
+        val code = if (isWet(w.code) && !rainWorthShowing(nowPct, nowAmt, w.fahrenheit)) 3 else w.code
+        return w.copy(hours = hours, days = days, code = code, condText = if (code != w.code) "" else w.condText)
     }
 
     suspend fun search(query: String): List<Place> {
@@ -126,18 +376,27 @@ object WeatherRepository {
         return w.hours.filter { !it.time.isBefore(from) }.take(hours).maxOfOrNull { it.precipPct } ?: 0
     }
 
-    /** Expected rain or snow amount over the next [hours] hours. */
+    /** Expected rain or snow amount over the next [hours] hours; -1 when the source doesn't give amounts. */
     fun rainAmountAhead(w: Weather, hours: Int = 12): Double {
         val from = LocalDateTime.now().withMinute(0).withSecond(0).withNano(0)
-        return w.hours.filter { !it.time.isBefore(from) }.take(hours).sumOf { it.precipAmount }
+        val hs = w.hours.filter { !it.time.isBefore(from) }.take(hours)
+        if (hs.isNotEmpty() && hs.all { it.precipAmount < 0 }) return -1.0
+        return hs.sumOf { it.precipAmount.coerceAtLeast(0.0) }
     }
 
-    /** True when rain is worth mentioning: a real chance and a measurable amount. */
+    /**
+     * True when rain is worth mentioning: a real chance and a measurable amount. Sources without
+     * amounts (the National Weather Service) need a 40% chance instead.
+     */
     fun rainWorthShowing(pct: Int, amount: Double, fahrenheit: Boolean): Boolean =
-        pct >= 30 && amount >= (if (fahrenheit) 0.01 else 0.2)
+        if (amount < 0) pct >= 40 else pct >= 30 && amount >= (if (fahrenheit) 0.01 else 0.2)
 
-    fun amountText(v: Double, fahrenheit: Boolean): String =
-        if (fahrenheit) String.format(Locale.US, "%.2f in", v) else String.format(Locale.US, "%.1f mm", v)
+    /** "0.12 in" / "3.1 mm", or "" when the source gives no amounts. */
+    fun amountText(v: Double, fahrenheit: Boolean): String = when {
+        v < 0 -> ""
+        fahrenheit -> String.format(Locale.US, "%.2f in", v)
+        else -> String.format(Locale.US, "%.1f mm", v)
+    }
 
     private fun fmt(v: Double) = String.format(Locale.US, "%.4f", v)
 

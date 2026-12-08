@@ -40,7 +40,7 @@ object NetUtil {
             val u = Uri.parse(url)
             val host = u.host ?: return url
             val port = if (u.port > 0) ":${u.port}" else ""
-            val segs = u.pathSegments.joinToString("/") { s -> if (s.length > 6) s.take(4) + "…" else s }
+            val segs = u.pathSegments.joinToString("/") { s -> if (s.length > 6) s.take(4) + "\u2026" else s }
             "${u.scheme}://${if (u.userInfo != null) "***@" else ""}$host$port/$segs"
         } catch (_: Exception) {
             url
@@ -73,6 +73,25 @@ object NetUtil {
         return "rtsp://" + rest + if (kept.isEmpty()) "" else "?" + kept.joinToString("&")
     }
 
+    /**
+     * Puts a camera login into the address: rtsp://user:pass@host:554/path. Special characters
+     * (@ : / # and so on) are encoded so they can't break the address. A login already typed into
+     * the address is replaced when [user] is filled in, and kept when it is empty.
+     */
+    fun withCredentials(url: String, user: String, pass: String): String {
+        val t = url.trim()
+        if (user.isBlank()) return t
+        val i = t.indexOf("://")
+        if (i < 0) return t
+        val scheme = t.substring(0, i + 3)
+        var rest = t.substring(i + 3)
+        val slash = rest.indexOf('/').let { if (it < 0) rest.length else it }
+        val at = if (slash > 0) rest.lastIndexOf('@', slash - 1) else -1
+        if (at >= 0) rest = rest.substring(at + 1)
+        val login = Uri.encode(user.trim(), null) + if (pass.isNotEmpty()) ":" + Uri.encode(pass, null) else ""
+        return "$scheme$login@$rest"
+    }
+
     /** The URL a camera will actually play, after optional rtsps -> rtsp conversion. */
     fun effectiveUrl(url: String, autoConvert: Boolean): String =
         if (autoConvert) rtspsToRtsp(url) ?: url.trim() else url.trim()
@@ -86,7 +105,12 @@ object NetUtil {
         headers.forEach { (k, v) -> c.setRequestProperty(k, v) }
         try {
             val code = c.responseCode
-            if (code !in 200..299) throw IOException("HTTP $code")
+            if (code !in 200..299) {
+                // Include the server's own short reason (Google and NWS explain bad keys or places).
+                val body = try { c.errorStream?.bufferedReader()?.use { it.readText() } } catch (_: Exception) { null }
+                val reason = body?.let { Regex("\"message\"\\s*:\\s*\"([^\"]+)").find(it)?.groupValues?.get(1) }
+                throw IOException(if (reason.isNullOrBlank()) "HTTP $code" else "HTTP $code: ${reason.take(160)}")
+            }
             c.inputStream.bufferedReader().use { it.readText() }
         } finally {
             c.disconnect()

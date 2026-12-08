@@ -18,6 +18,7 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.menachem.camdeck.data.CameraConfig
 import com.menachem.camdeck.data.ScaleMode
+import com.menachem.camdeck.util.NetUtil
 
 /**
  * Media3 ExoPlayer engine (Google's open-source player) as an alternative to VLC.
@@ -82,10 +83,11 @@ class ExoStreamPlayer(context: Context, private val cfg: CameraConfig) : StreamP
     override fun play(url: String, hwDecode: Boolean) {
         if (released) return
         preferSoftware = !hwDecode
+        // Camera login (Settings -> camera -> Username / Password) goes into the address.
         val source = RtspMediaSource.Factory()
             .setForceUseRtpTcp(cfg.tcp)
             .setTimeoutMs(8_000)
-            .createMediaSource(MediaItem.fromUri(Uri.parse(url)))
+            .createMediaSource(MediaItem.fromUri(Uri.parse(NetUtil.withCredentials(url, cfg.username, cfg.password))))
         player.setMediaSource(source)
         player.prepare()
         player.playWhenReady = true
