@@ -61,6 +61,7 @@ import com.menachem.camdeck.data.CustomEvent
 import com.menachem.camdeck.data.HebChange
 import com.menachem.camdeck.data.LayoutMode
 import com.menachem.camdeck.data.Placement
+import com.menachem.camdeck.data.Prefs
 import com.menachem.camdeck.data.WidgetSlot
 import com.menachem.camdeck.data.ZSpot
 import com.menachem.camdeck.info.CalEvent
@@ -279,7 +280,7 @@ fun ClockBar(s: AppSettings, updateReady: Boolean, setupIncomplete: Boolean, onO
     val months by HebcalMonth.data.collectAsState()
     val zst by DailyZmanim.state.collectAsState()
     val minute = now / 60_000
-    val rolled = remember(minute, zst.day, s.hebChange) { hebRolled(s, zst.day) }
+    val rolled = remember(minute, zst, s.hebChange) { hebRolled(s, DailyZmanim.current(zst)) }
     val hebDate = remember(minute, rolled, s.hebrewDateHebrew, s.hebNightLabel) {
         HebrewDate.clockText(now, rolled, s.hebrewDateHebrew, s.hebNightLabel)
     }
@@ -377,7 +378,7 @@ fun MiniClockOverlay(s: AppSettings, modifier: Modifier) {
     val weather by WeatherRepository.state.collectAsState()
     val zst by DailyZmanim.state.collectAsState()
     val minute = now / 60_000
-    val rolled = remember(minute, zst.day, s.hebChange) { hebRolled(s, zst.day) }
+    val rolled = remember(minute, zst, s.hebChange) { hebRolled(s, DailyZmanim.current(zst)) }
     val hebDate = remember(minute, rolled, s.hebrewDateHebrew, s.hebNightLabel) {
         HebrewDate.clockText(now, rolled, s.hebrewDateHebrew, s.hebNightLabel)
     }
@@ -844,6 +845,13 @@ private fun HolidayList(items: List<HolidayItem>, today: LocalDate, s: AppSettin
 fun AgendaCard(compact: Boolean, modifier: Modifier) {
     val context = LocalContext.current
     val events by CalendarRepository.events.collectAsState()
+    // Tap an event: the same Google-style event card as the big calendar.
+    var open by remember { mutableStateOf<CalEvent?>(null) }
+    var editing by remember { mutableStateOf<CustomEvent?>(null) }
+    open?.let { ev ->
+        EventDetailDialog(ev, ev.startDay(), Prefs.current, onEdit = { c -> open = null; editing = c }) { open = null }
+    }
+    editing?.let { c -> EventEditorDialog(c, c.date, { editing = null }) }
     PanelCard(modifier, padding = 12.dp) {
         Text("Coming up", color = Palette.Text, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
         Spacer(Modifier.height(4.dp))
@@ -862,7 +870,7 @@ fun AgendaCard(compact: Boolean, modifier: Modifier) {
                     Text(header, color = Palette.Accent, fontSize = 12.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 4.dp))
                     lastHeader = header
                 }
-                EventRow(ev)
+                EventRow(ev) { open = ev }
             }
         }
     }
@@ -888,8 +896,11 @@ private fun dayHeader(ev: CalEvent): String {
 }
 
 @Composable
-private fun EventRow(ev: CalEvent) {
-    Row(Modifier.fillMaxWidth().padding(vertical = 3.dp), verticalAlignment = Alignment.CenterVertically) {
+private fun EventRow(ev: CalEvent, onClick: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).clickable { onClick() }.padding(vertical = 3.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
         Box(
             Modifier
                 .width(4.dp)
