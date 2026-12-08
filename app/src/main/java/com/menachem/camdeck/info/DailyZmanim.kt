@@ -157,6 +157,15 @@ object DailyZmanim {
         }
     }
 
+    /**
+     * The day to show as "today": the preloaded copy of [date] when there is one, otherwise the
+     * last loaded day (which the views then mark as not updated). Before, the screen kept showing
+     * yesterday's times after midnight whenever the internet was down, even though today's were
+     * already saved on the tablet by the preload.
+     */
+    fun current(st: State = _state.value, date: LocalDate = LocalDate.now()): Day? =
+        st.days[date] ?: st.day?.takeIf { it.date == date } ?: st.day
+
     /** A day that is already on the tablet (preloaded, looked up, or today's), or null. */
     fun cached(date: LocalDate): Day? {
         val st = _state.value
