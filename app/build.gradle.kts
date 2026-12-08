@@ -86,6 +86,9 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.9.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
 
+    // Invitation scanner: reads camera/gallery EXIF orientation (JPEG and HEIC) to turn photos upright
+    implementation("androidx.exifinterface:exifinterface:1.3.7")
+
     // Video engines (open source, not rebuilt here)
     implementation("org.videolan.android:libvlc-all:3.6.0")          // LGPL-2.1
     implementation("androidx.media3:media3-exoplayer:1.8.0")         // Apache-2.0
