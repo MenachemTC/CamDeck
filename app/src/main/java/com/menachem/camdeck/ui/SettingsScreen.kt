@@ -203,6 +203,7 @@ private fun CamerasSection(s: AppSettings) {
                         append(" \u00B7 ${cam.latencyMs} ms buffer")
                         if (cam.subUrl.isNotBlank()) append(" \u00B7 grid sub-stream")
                         if (cam.autoRtsp && NetUtil.isRtsps(cam.url)) append(" \u00B7 plays as rtsp://")
+                        if (cam.username.isNotBlank()) append(" \u00B7 login: ${cam.username}")
                         if (cam.decoder == DecoderMode.HARDWARE) append(" \u00B7 hardware decoder")
                         if (cam.decoder == DecoderMode.SOFTWARE) append(" \u00B7 software decoder")
                     }
@@ -318,6 +319,7 @@ private fun CameraEditDialog(
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri)
                 )
                 RtspsHelper(c.url, c.autoRtsp) { converted -> c = c.copy(url = converted) }
+                CameraLoginFields(c) { updated -> c = updated }
                 SwitchRow(
                     "Auto-convert rtsps:// to rtsp://",
                     "Plays UniFi rtsps:7441 links as rtsp:7447 and drops ?enableSrtp. Turn off only to try RTSPS directly.",
@@ -329,7 +331,7 @@ private fun CameraEditDialog(
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri)
                 )
                 RtspsHelper(c.subUrl, c.autoRtsp) { converted -> c = c.copy(subUrl = converted) }
-                Hint("With several cameras, tiles use the low-res stream (UniFi \"Medium/Low\" quality) and switch to the main stream when you tap one.")
+                Hint("With several cameras, tiles use the low-res stream (UniFi \"Medium/Low\" quality) and switch to the main stream when you tap one. The same login is used for both.")
                 ChoiceRow("Player engine", PlayerEngine.entries.map { it to it.label }, c.engine) { v -> c = c.copy(engine = v) }
                 ChoiceRow("Video decoder", DecoderMode.entries.map { it to it.label }, c.decoder) { v -> c = c.copy(decoder = v) }
                 Hint("Auto uses the tablet's hardware decoder and switches this camera to software decoding if the picture keeps freezing while data is still arriving.")
@@ -352,6 +354,7 @@ private fun CameraEditDialog(
                     Spacer(Modifier.width(12.dp))
                     testResult?.let { Text(it, color = Palette.TextDim, fontSize = 13.sp) }
                 }
+                Hint("Test connection checks the camera can be reached; a wrong login shows up on the display as \"could not open\".")
             }
         },
         confirmButton = {
@@ -467,7 +470,8 @@ private fun WeatherSection(activity: MainActivity, s: AppSettings) {
     var results by remember { mutableStateOf<List<Place>>(emptyList()) }
     var searching by remember { mutableStateOf(false) }
 
-    SectionHeader("Weather", "From Open-Meteo: free, no ads. Tap the weather card for the full forecast.")
+    SectionHeader("Weather", "Tap the weather card for the full forecast.")
+    WeatherSourceSettings(s)
     SettingsCard {
         ChoiceRow("Weather card", placementOptions, s.weatherPlacement) { v -> Prefs.update { it.copy(weatherPlacement = v) } }
         Hint("Hidden: the temperature still shows small at the end of the clock bar.")
@@ -968,9 +972,9 @@ private fun BackupSection(activity: MainActivity, s: AppSettings) {
     var importText by remember { mutableStateOf("") }
     SectionHeader("Backup", "Save your cameras, layout and added events so a reinstall or a second tablet takes seconds.")
     SettingsCard {
-        Hint("The export includes your stream URLs (and their tokens) and your added events, but not the GitHub token. Keep it private.")
+        Hint("The export includes your stream URLs, camera logins and added events, but not the GitHub token or the Google key. Keep it private.")
         OutlinedButton(onClick = {
-            val json = s.copy(widgets = emptyList(), updateToken = "").toJson().toString(2)
+            val json = s.copy(widgets = emptyList(), updateToken = "", googleWeatherKey = "").toJson().toString(2)
             val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, json)
             KioskHelper.openExternal(activity, Intent.createChooser(send, "Export CamDeck settings"))
         }) { Text("Export settings") }
@@ -983,7 +987,7 @@ private fun BackupSection(activity: MainActivity, s: AppSettings) {
         Button(onClick = {
             try {
                 val parsed = AppSettings.fromJson(JSONObject(importText))
-                Prefs.update { cur -> parsed.copy(widgets = cur.widgets, updateToken = cur.updateToken) }
+                Prefs.update { cur -> parsed.copy(widgets = cur.widgets, updateToken = cur.updateToken, googleWeatherKey = cur.googleWeatherKey) }
                 importText = ""
                 Toast.makeText(activity, "Settings imported", Toast.LENGTH_SHORT).show()
             } catch (e: Exception) {
@@ -1000,8 +1004,8 @@ private fun AboutSection() {
     SectionHeader("About CamDeck", "Version ${BuildConfig.VERSION_NAME}")
     SettingsCard {
         Hint("Video: libVLC (VideoLAN, LGPL-2.1) and Media3 ExoPlayer (Google, Apache-2.0), used as published libraries.")
-        Hint("Weather: Open-Meteo.com (CC BY 4.0). Jewish calendar and zmanim: Hebcal.com (CC BY 4.0), Chabad.org zmanim, and Android ICU for Hebrew dates.")
-        Hint("No ads, no analytics. Network traffic: your camera streams, Open-Meteo, Hebcal, Chabad.org (zmanim), and GitHub when checking for updates.")
+        Hint("Weather: US National Weather Service, Google Weather API, or Open-Meteo.com (CC BY 4.0). Jewish calendar and zmanim: Hebcal.com (CC BY 4.0), Chabad.org zmanim, and Android ICU for Hebrew dates.")
+        Hint("No ads, no analytics. Network traffic: your camera streams, the weather source you chose, Hebcal, Chabad.org (zmanim), and GitHub when checking for updates.")
     }
     Box(Modifier.fillMaxWidth())
 }

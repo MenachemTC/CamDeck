@@ -116,17 +116,24 @@ private fun SectionLabel(text: String) {
     Text(text, color = Palette.TextDim, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 12.dp, bottom = 4.dp))
 }
 
+/** Adds " · 0.12 in" when the source gives amounts, nothing when it doesn't. */
+private fun withAmount(pct: Int, amount: Double, fahrenheit: Boolean): String {
+    val a = WeatherRepository.amountText(amount, fahrenheit)
+    return "$pct%" + if (a.isNotEmpty()) " \u00B7 $a" else ""
+}
+
 // ------------------------------------------------------------------ weather
 
 @Composable
 fun WeatherDetailDialog(s: AppSettings, w: Weather, onDismiss: () -> Unit) {
-    val (icon, desc) = WeatherRepository.describe(w.code, w.isDay)
+    val (icon, desc0) = WeatherRepository.describe(w.code, w.isDay)
+    val desc = w.condText.ifBlank { desc0 }
     val today = w.days.firstOrNull()
     val speed = if (w.fahrenheit) "mph" else "km/h"
     val rainPct = WeatherRepository.rainChanceAhead(w)
     val rainAmt = WeatherRepository.rainAmountAhead(w)
     val updated = SimpleDateFormat(if (s.use24h) "HH:mm" else "h:mm a", Locale.US).format(Date(w.fetchedAt))
-    DetailDialog(s.weatherPlace.substringBefore(','), "Updated $updated", onDismiss) {
+    DetailDialog(s.weatherPlace.substringBefore(','), "Updated $updated \u00B7 ${w.source}", onDismiss) {
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
             Row(
                 Modifier
@@ -148,16 +155,16 @@ fun WeatherDetailDialog(s: AppSettings, w: Weather, onDismiss: () -> Unit) {
             }
             Spacer(Modifier.height(10.dp))
             SpreadRow(Modifier.fillMaxWidth(), fill = true, minGap = 8.dp, lineGap = 8.dp) {
-                Stat("Rain, next 12 h", "$rainPct% \u00B7 ${WeatherRepository.amountText(rainAmt, w.fahrenheit)}")
-                Stat("Humidity", "${w.humidity}%")
+                Stat("Rain, next 12 h", withAmount(rainPct, rainAmt, w.fahrenheit))
+                if (w.humidity > 0) Stat("Humidity", "${w.humidity}%")
                 Stat("Wind", "${w.wind.roundToInt()} $speed")
-                if (today != null) Stat("Gusts today up to", "${today.windMax.roundToInt()} $speed")
-                if (today != null) Stat("UV index max", String.format(Locale.US, "%.0f", today.uvMax))
+                if (today != null && today.windMax > 0) Stat("Gusts today up to", "${today.windMax.roundToInt()} $speed")
+                if (today != null && today.uvMax > 0) Stat("UV index max", String.format(Locale.US, "%.0f", today.uvMax))
                 w.sunrise?.let { Stat("Sunrise", hm(it, s.use24h)) }
                 w.sunset?.let { Stat("Sunset", hm(it, s.use24h)) }
             }
 
-            SectionLabel("Next 48 hours \u2014 swipe sideways")
+            SectionLabel("Next hours \u2014 swipe sideways")
             val nowHour = LocalDateTime.now().withMinute(0).withSecond(0).withNano(0)
             val hours = w.hours.filter { !it.time.isBefore(nowHour) }.take(48)
             val fmt = DateTimeFormatter.ofPattern(if (s.use24h) "HH:mm" else "h a", Locale.US)
@@ -208,7 +215,7 @@ fun WeatherDetailDialog(s: AppSettings, w: Weather, onDismiss: () -> Unit) {
                             maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.width(120.dp)
                         )
                         Text(
-                            if (d.precipPct > 0) "${d.precipPct}% \u00B7 ${WeatherRepository.amountText(d.precipAmount, w.fahrenheit)}" else "",
+                            if (d.precipPct > 0) withAmount(d.precipPct, d.precipAmount, w.fahrenheit) else "",
                             color = RainBlue, fontSize = 12.sp, modifier = Modifier.width(110.dp)
                         )
                         Text("${d.min.roundToInt()}\u00B0", color = Palette.TextDim, fontSize = 15.sp, textAlign = TextAlign.End, modifier = Modifier.width(40.dp))
@@ -225,7 +232,14 @@ fun WeatherDetailDialog(s: AppSettings, w: Weather, onDismiss: () -> Unit) {
                     }
                 }
             }
-            Text("Weather data by Open-Meteo.com", color = Palette.TextDim, fontSize = 10.sp, modifier = Modifier.padding(top = 8.dp))
+            Text(
+                when {
+                    w.source.startsWith("Google") -> "Weather data: Google"
+                    w.source.startsWith("US National") -> "Weather data: US National Weather Service (weather.gov)"
+                    else -> "Weather data: ${w.source} \u00B7 Open-Meteo.com (CC BY 4.0)"
+                },
+                color = Palette.TextDim, fontSize = 10.sp, modifier = Modifier.padding(top = 8.dp)
+            )
         }
     }
 }
