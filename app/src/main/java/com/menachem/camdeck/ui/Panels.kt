@@ -625,9 +625,15 @@ fun MonthCalendarCard(s: AppSettings, compact: Boolean, modifier: Modifier) {
             }
             if (sideSlot) ScanIcon()
         }
-        Column(if (compact) Modifier.weight(1f) else Modifier) {
+        // The weeks (and the list of upcoming days) scroll when the card is shorter than they need,
+        // for example above/below the camera or with a fixed card height. Rows never shrink below
+        // a readable size; with room to spare they stretch to fill the card.
+        val weeks = cells.size / 7
+        BoxWithConstraints(Modifier.fillMaxWidth().then(if (compact) Modifier.weight(1f) else Modifier)) {
+            val rowH = if (compact && constraints.hasBoundedHeight) maxOf(34.dp, maxHeight / weeks) else 42.dp
+          Column(Modifier.fillMaxWidth().then(if (compact) Modifier.fillMaxHeight().verticalScroll(rememberScrollState()) else Modifier)) {
             cells.chunked(7).forEach { week ->
-                Row(Modifier.fillMaxWidth().then(if (compact) Modifier.weight(1f) else Modifier.height(42.dp))) {
+                Row(Modifier.fillMaxWidth().height(rowH)) {
                     week.forEachIndexed { col, cell ->
                         DayCell(
                             cell = cell,
@@ -643,6 +649,8 @@ fun MonthCalendarCard(s: AppSettings, compact: Boolean, modifier: Modifier) {
                     if (sideSlot) Spacer(Modifier.width(iconSlot))
                 }
             }
+            if (compact && s.monthShowList) HolidayList(items, today, s)
+          }
         }
         if (!compact && s.monthShowList) HolidayList(items, today, s)
     }
