@@ -1,30 +1,32 @@
 # CamDeck stabilization workplan
 
-Baseline v1.0.37. Evidence: code review, not device testing.
+Baseline v1.0.37. A build passing does not mean the tablet was tested.
 
 ## P0: Data safety
-- [x] Stop forced sync from clearing existing calendar event IDs.
-- [x] Do not recreate calendar events deleted outside CamDeck without user review.
-- [x] Do not silently substitute a local calendar for an unavailable selected calendar.
-- [x] Reattempt incomplete daily sync rather than treating it as successful.
-- [ ] Restore confirmation and merge conflict handling.
-- [ ] Backup file atomic writes, ownership after reinstall and verified retention.
-- [ ] Include saved Torah facts and vorts in backup/restore.
+- [x] Force sync no longer clears existing calendar event IDs.
+- [x] Missing calendar copies are not silently recreated.
+- [x] Unavailable selected calendars do not silently fall back to local storage.
+- [x] Daily sync completion is recorded only after successful event writes.
+- [x] Backups are written as unique files, read back for verification, then published; no overwrite of an old good backup.
+- [x] Backup restore validates its payload, preserves known mirror IDs and does not auto-insert restored events.
+- [ ] Add explicit confirmation and merge conflict preview before replacing settings on restore.
+- [ ] Verify MediaStore ownership and retention on a reinstalled Android tablet.
+- [ ] Include saved Torah facts and vorts in backup and restore.
 
 ## P1: AI
 - [ ] Serialize concurrent daily quota reservations.
-- [ ] Midnight and Hebrew-date rollover test cases.
-- [ ] Validate AI fields and source claims; never guess missing parsha.
+- [ ] Test midnight and Hebrew-date rollover.
+- [ ] Validate AI fields and source claims; never guess a missing parsha.
 - [ ] Keep old answer visible during failed refresh.
 
 ## P1: Calendar, zmanim and UI
 - [ ] Test all-day, recurring, DST, timezone and multi-day Yom Tov behavior.
-- [ ] Test calendar duplication prevention on a disposable test calendar.
+- [ ] Test calendar reconciliation on a disposable calendar.
 - [ ] Test responsive clock and dialog layouts on target tablet.
 
 ## Release gates
-- [ ] GitHub Android build passes after latest changes.
-- [ ] Restore a real backup on a disposable emulator/device.
-- [ ] Review all new code for credentials, data loss and regressions.
+- [ ] Android build passes after these latest commits.
+- [ ] Restore a backup on a disposable device.
+- [ ] Review the latest changes for privacy, data loss and regressions.
 
-Only check an item when there is implementation evidence. A passing build is not a device test.
+Unfinished items are not claimed as fixed.
