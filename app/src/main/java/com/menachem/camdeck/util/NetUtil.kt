@@ -96,6 +96,38 @@ object NetUtil {
     fun effectiveUrl(url: String, autoConvert: Boolean): String =
         if (autoConvert) rtspsToRtsp(url) ?: url.trim() else url.trim()
 
+    /**
+     * POST a JSON body and return the response. Used for the invitation scanner. [timeoutMs] is
+     * long because vision models can take a while on a large photo. Secrets go in [headers], never
+     * in the address, so they can't end up in an error message.
+     */
+    suspend fun httpPostJson(url: String, body: String, headers: Map<String, String>, timeoutMs: Int = 90_000): String =
+        withContext(Dispatchers.IO) {
+            val bytes = body.toByteArray(Charsets.UTF_8)
+            val c = URL(url).openConnection() as HttpURLConnection
+            c.connectTimeout = 15_000
+            c.readTimeout = timeoutMs
+            c.requestMethod = "POST"
+            c.doOutput = true
+            c.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            c.setRequestProperty("Accept", "application/json")
+            c.setRequestProperty("User-Agent", "CamDeck/1.0 (personal home display)")
+            headers.forEach { (k, v) -> c.setRequestProperty(k, v) }
+            c.setFixedLengthStreamingMode(bytes.size)
+            try {
+                c.outputStream.use { it.write(bytes) }
+                val code = c.responseCode
+                if (code !in 200..299) {
+                    val err = try { c.errorStream?.bufferedReader()?.use { it.readText() } } catch (_: Exception) { null }
+                    val reason = err?.let { Regex("\"message\"\\s*:\\s*\"([^\"]+)").find(it)?.groupValues?.get(1) }
+                    throw IOException(if (reason.isNullOrBlank()) "HTTP $code" else "HTTP $code: ${reason.take(200)}")
+                }
+                c.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            } finally {
+                c.disconnect()
+            }
+        }
+
     /** GET [url] and return the body. [headers] are added to (or replace) the defaults. */
     suspend fun httpGet(url: String, headers: Map<String, String> = emptyMap()): String = withContext(Dispatchers.IO) {
         val c = URL(url).openConnection() as HttpURLConnection

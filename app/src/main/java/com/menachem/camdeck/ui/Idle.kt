@@ -35,6 +35,12 @@ fun ReturnWhenIdle(seconds: Int, minSeconds: Int = 0, onIdle: () -> Unit) {
         val limit = maxOf(seconds, minSeconds) * 1000L
         while (true) {
             delay(2_000)
+            // While another app (camera, photo picker) is open for CamDeck, nothing here closes:
+            // closing the screen that launched it would lose the photo it sends back.
+            if (AppState.isSuppressed()) {
+                AppState.touch()
+                continue
+            }
             if (AppState.idleMs() > limit) {
                 cb()
                 break
