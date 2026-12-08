@@ -9,8 +9,18 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.URL
 
+/**
+ * A server answered with an error. [code] is the HTTP status, [reason] the server's own short
+ * message (when it sent one) and [body] the first part of its reply, for the log.
+ */
+class HttpException(val code: Int, val reason: String, val body: String) :
+    IOException(if (reason.isBlank()) "HTTP $code" else "HTTP $code: $reason")
+
 object NetUtil {
     data class Endpoint(val host: String, val port: Int)
+
+    private fun reasonOf(body: String?): String =
+        body?.let { Regex("\"message\"\\s*:\\s*\"([^\"]+)").find(it)?.groupValues?.get(1) }.orEmpty().take(240)
 
     fun endpoint(url: String): Endpoint? {
         val u = try { Uri.parse(url.trim()) } catch (_: Exception) { return null }
@@ -101,7 +111,7 @@ object NetUtil {
      * long because vision models can take a while on a large photo. Secrets go in [headers], never
      * in the address, so they can't end up in an error message.
      */
-    suspend fun httpPostJson(url: String, body: String, headers: Map<String, String>, timeoutMs: Int = 90_000): String =
+    suspend fun httpPostJson(url: String, body: String, headers: Map<String, String>, timeoutMs: Int = 120_000): String =
         withContext(Dispatchers.IO) {
             val bytes = body.toByteArray(Charsets.UTF_8)
             val c = URL(url).openConnection() as HttpURLConnection
@@ -119,8 +129,7 @@ object NetUtil {
                 val code = c.responseCode
                 if (code !in 200..299) {
                     val err = try { c.errorStream?.bufferedReader()?.use { it.readText() } } catch (_: Exception) { null }
-                    val reason = err?.let { Regex("\"message\"\\s*:\\s*\"([^\"]+)").find(it)?.groupValues?.get(1) }
-                    throw IOException(if (reason.isNullOrBlank()) "HTTP $code" else "HTTP $code: ${reason.take(200)}")
+                    throw HttpException(code, reasonOf(err), err.orEmpty().take(600))
                 }
                 c.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
             } finally {
@@ -140,8 +149,7 @@ object NetUtil {
             if (code !in 200..299) {
                 // Include the server's own short reason (Google and NWS explain bad keys or places).
                 val body = try { c.errorStream?.bufferedReader()?.use { it.readText() } } catch (_: Exception) { null }
-                val reason = body?.let { Regex("\"message\"\\s*:\\s*\"([^\"]+)").find(it)?.groupValues?.get(1) }
-                throw IOException(if (reason.isNullOrBlank()) "HTTP $code" else "HTTP $code: ${reason.take(160)}")
+                throw HttpException(code, reasonOf(body), body.orEmpty().take(600))
             }
             c.inputStream.bufferedReader().use { it.readText() }
         } finally {
