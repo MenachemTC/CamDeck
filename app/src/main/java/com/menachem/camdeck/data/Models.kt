@@ -76,6 +76,7 @@ enum class VisionProvider(val label: String, val defaultModel: String) {
     OPENAI("OpenAI", "gpt-4o"),
     GEMINI("Google Gemini", "gemini-2.5-flash"),
     ANTHROPIC("Anthropic Claude", "claude-sonnet-4-5"),
+    OPENROUTER("OpenRouter (many models, some free)", "google/gemini-2.5-flash"),
 }
 
 enum class Repeat(val label: String) { NONE("Once"), WEEKLY("Every week"), YEARLY("Every year") }
@@ -286,6 +287,7 @@ data class AppSettings(
     val visionModel: String = "",                     // blank = the provider's default
     val visionKey: String = "",
     val calScanIcon: Boolean = true,                  // small camera icon on the month calendar card
+    val inviteLastFirst: Boolean = true,              // scanned titles: "Cohen Moshe & Levi Sarah"
 
     val widgets: List<WidgetSlot> = emptyList(),
     val widgetsInteractive: Boolean = false,   // locked: widgets are display-only
@@ -331,7 +333,7 @@ data class AppSettings(
         o.put("customEvents", JSONArray().also { a -> customEvents.forEach { a.put(it.toJson()) } })
         o.put("eventsCalendarId", eventsCalendarId).put("eventsInClock", eventsInClock)
         o.put("visionProvider", visionProvider.name).put("visionModel", visionModel).put("visionKey", visionKey)
-        o.put("calScanIcon", calScanIcon)
+        o.put("calScanIcon", calScanIcon).put("inviteLastFirst", inviteLastFirst)
         o.put("widgets", JSONArray().also { a ->
             widgets.forEach {
                 a.put(JSONObject().put("id", it.id).put("heightDp", it.heightDp).put("placement", it.placement.name))
@@ -433,6 +435,7 @@ data class AppSettings(
                 visionModel = o.optString("visionModel", d.visionModel),
                 visionKey = o.optString("visionKey", d.visionKey),
                 calScanIcon = o.optBoolean("calScanIcon", d.calScanIcon),
+                inviteLastFirst = o.optBoolean("inviteLastFirst", d.inviteLastFirst),
                 widgets = widgets,
                 widgetsInteractive = o.optBoolean("widgetsInteractive", d.widgetsInteractive),
                 pin = o.optString("pin", d.pin),
