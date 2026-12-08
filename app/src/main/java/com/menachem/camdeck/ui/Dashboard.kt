@@ -40,6 +40,8 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -92,10 +94,14 @@ fun Dashboard(activity: MainActivity, settings: AppSettings, onOpenSettings: () 
     if (focusedId != null) ReturnWhenIdle(settings.homeReturnSec) { focusedId = null }
     val online by NetworkMonitor.online.collectAsState()
 
-    // Background refresh loops for the cards. Each loop is a separate coroutine on the main
-    // dispatcher; the network work inside each repository runs on Dispatchers.IO, so a slow server
-    // never blocks the video, the clock or another card. Each loop restarts only when its own inputs change.
-    LaunchedEffect(settings.weatherLat, settings.weatherLon, settings.fahrenheit, online) {
+    // Background refresh loops. Each is a separate coroutine; the network work runs on
+    // Dispatchers.IO, so a slow server never blocks the video, the clock or another card.
+    //   weather: every 20 min    · your calendar: every 5 min (and right after you add an event)
+    //   zmanim: checked every minute, downloaded once a new day starts and every 6 h
+    //   Hebcal month (parsha, holidays, weekly candle lighting): every 3 h, server copy kept 12 h
+    //   app updates: 2 min after start, then every 6 h
+    // All of them also restart when Wi-Fi comes back.
+    LaunchedEffect(settings.weatherLat, settings.weatherLon, settings.fahrenheit, settings.weatherSource, settings.googleWeatherKey, online) {
         while (true) {
             WeatherRepository.refresh(settings)   // also gives sunset for the Hebrew date
             delay(20 * 60_000L)
@@ -109,7 +115,7 @@ fun Dashboard(activity: MainActivity, settings: AppSettings, onOpenSettings: () 
     }
     // Daily zmanim: show the cached day at once, then refresh at start, every 6 hours, right after
     // midnight, and when the network comes back. A failed refresh keeps the last good day on
-    // screen (marked as not updated) instead of blanking it.
+    // screen (marked as not updated) instead of blanking it, and is retried every 5 minutes.
     val zWanted = settings.zFields.any {
         it.spot == ZSpot.UNDER_FEED || it.spot == ZSpot.CLOCK || (it.spot == ZSpot.CARD && settings.zPlacement != Placement.OFF)
     }
@@ -332,7 +338,14 @@ fun CameraTile(
     modifier: Modifier,
 ) {
     val context = LocalContext.current
-    val session = remember(camera, url, settings.stallTimeoutSec, settings.periodicRestartHours, settings.freezeWarnSec) {
+    val started by AppState.activityStarted.collectAsState()
+    // Each time the app goes to the background (screen off, lock button, another app), the next
+    // return gets a brand-new player. While the screen is off Android destroys the video surface;
+    // the old player kept drawing into the dead surface and reconnected forever. Opening Settings
+    // "fixed" it only because that also made a new player; this does the same automatically.
+    var generation by remember { mutableIntStateOf(0) }
+    LaunchedEffect(started) { if (!started) generation++ }
+    val session = remember(camera, url, settings.stallTimeoutSec, settings.periodicRestartHours, settings.freezeWarnSec, generation) {
         CameraSession(
             context, camera, url,
             stallTimeoutMs = settings.stallTimeoutSec.coerceIn(5, 300) * 1000L,
@@ -343,7 +356,6 @@ fun CameraTile(
     DisposableEffect(session) {
         onDispose { session.release() }
     }
-    val started by AppState.activityStarted.collectAsState()
     LaunchedEffect(session, started) {
         if (started) session.start() else session.stop()
     }
@@ -355,14 +367,18 @@ fun CameraTile(
     val shape = RoundedCornerShape(if (fullBleed) 0.dp else 18.dp)
 
     Box(modifier.clip(shape).background(Color.Black)) {
-        AndroidView(
-            factory = { _ ->
-                val v = session.player.view
-                (v.parent as? ViewGroup)?.removeView(v)
-                v
-            },
-            modifier = Modifier.fillMaxSize()
-        )
+        // key(session): a new player gets a new video view. Without it the screen kept showing the
+        // old, released player's view.
+        key(session) {
+            AndroidView(
+                factory = { _ ->
+                    val v = session.player.view
+                    (v.parent as? ViewGroup)?.removeView(v)
+                    v
+                },
+                modifier = Modifier.fillMaxSize()
+            )
+        }
         when {
             !playing -> StatusOverlay(camera.name, status, health, settings.use24h, Modifier.fillMaxSize())
             !health.hadFrame -> StartingOverlay(camera.name, Modifier.fillMaxSize())
