@@ -55,6 +55,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -66,32 +67,42 @@ import com.menachem.camdeck.BuildConfig
 import com.menachem.camdeck.data.AppSettings
 import com.menachem.camdeck.data.CameraConfig
 import com.menachem.camdeck.data.ClockPlacement
+import com.menachem.camdeck.data.CustomEvent
 import com.menachem.camdeck.data.DecoderMode
+import com.menachem.camdeck.data.HebChange
 import com.menachem.camdeck.data.LayoutMode
 import com.menachem.camdeck.data.OrientationMode
 import com.menachem.camdeck.data.PanelSide
 import com.menachem.camdeck.data.Placement
 import com.menachem.camdeck.data.PlayerEngine
 import com.menachem.camdeck.data.Prefs
+import com.menachem.camdeck.data.Repeat
 import com.menachem.camdeck.data.ScaleMode
 import com.menachem.camdeck.info.CalInfo
 import com.menachem.camdeck.info.CalendarRepository
+import com.menachem.camdeck.info.EventStore
 import com.menachem.camdeck.info.Place
 import com.menachem.camdeck.info.WeatherRepository
-import com.menachem.camdeck.info.ZmanimRepository
 import com.menachem.camdeck.kiosk.KioskHelper
 import com.menachem.camdeck.update.UpdateManager
 import com.menachem.camdeck.util.EventLog
 import com.menachem.camdeck.util.NetUtil
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.time.LocalDate
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 import kotlin.math.roundToInt
 
 private enum class Section(val title: String, val icon: String) {
     CAMERAS("Cameras", "\uD83D\uDCF9"),
-    DISPLAY("Display", "\uD83D\uDDA5\uFE0F"),
-    INFO("Weather & calendar", "\u26C5"),
+    LAYOUT("Screen layout", "\uD83D\uDDA5\uFE0F"),
+    CLOCK("Clock & Hebrew date", "\uD83D\uDD52"),
     ZMANIM("Zmanim", "\uD83D\uDD6F\uFE0F"),
+    CALENDAR("Calendar & events", "\uD83D\uDCC5"),
+    WEATHER("Weather", "\u26C5"),
     WIDGETS("Widgets", "\uD83E\uDDE9"),
     KIOSK("Always on", "\uD83D\uDD12"),
     UPDATES("Updates", "\u2B06\uFE0F"),
@@ -153,9 +164,11 @@ fun SettingsScreen(activity: MainActivity, settings: AppSettings, onClose: () ->
         ) {
             when (section) {
                 Section.CAMERAS -> CamerasSection(settings)
-                Section.DISPLAY -> DisplaySection(settings)
-                Section.INFO -> InfoSection(activity, settings)
+                Section.LAYOUT -> LayoutSection(settings)
+                Section.CLOCK -> ClockSection(settings)
                 Section.ZMANIM -> ZmanimSettings(settings)
+                Section.CALENDAR -> CalendarSection(activity, settings)
+                Section.WEATHER -> WeatherSection(activity, settings)
                 Section.WIDGETS -> WidgetsSection(activity, settings)
                 Section.KIOSK -> KioskSection(activity, settings)
                 Section.UPDATES -> UpdatesSection(activity, settings)
@@ -297,10 +310,10 @@ private fun CameraEditDialog(
         onDismissRequest = onDismiss,
         title = { Text(if (isNew) "Add camera" else "Edit camera") },
         text = {
-            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(c.name, { v -> c = c.copy(name = v) }, label = { Text("Name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            Column(Modifier.trackTouches().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(c.name, { v -> c = c.copy(name = v); AppState.touch() }, label = { Text("Name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 OutlinedTextField(
-                    c.url, { v -> c = c.copy(url = v.trim()) },
+                    c.url, { v -> c = c.copy(url = v.trim()); AppState.touch() },
                     label = { Text("Stream URL (rtsp:// or rtsps://)") }, singleLine = true, modifier = Modifier.fillMaxWidth(),
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri)
                 )
@@ -311,7 +324,7 @@ private fun CameraEditDialog(
                     c.autoRtsp
                 ) { v -> c = c.copy(autoRtsp = v) }
                 OutlinedTextField(
-                    c.subUrl, { v -> c = c.copy(subUrl = v.trim()) },
+                    c.subUrl, { v -> c = c.copy(subUrl = v.trim()); AppState.touch() },
                     label = { Text("Optional low-res URL for the grid") }, singleLine = true, modifier = Modifier.fillMaxWidth(),
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri)
                 )
@@ -356,22 +369,22 @@ private fun CameraEditDialog(
     )
 }
 
-// ---------------------------------------------------------------- Display
+// ---------------------------------------------------------------- Screen layout
 
 @Composable
-private fun DisplaySection(s: AppSettings) {
-    SectionHeader("Display")
+private fun LayoutSection(s: AppSettings) {
+    SectionHeader("Screen layout", "The overall arrangement. Each card's own position is set in its section (Weather, Calendar & events, Zmanim, Widgets).")
     SettingsCard {
         ChoiceRow("Layout", LayoutMode.entries.map { it to it.label }, s.layout) { v -> Prefs.update { it.copy(layout = v) } }
-        ChoiceRow("Side panel", PanelSide.entries.map { it to it.label }, s.panelSide) { v -> Prefs.update { it.copy(panelSide = v) } }
+        ChoiceRow("Side panel on the", PanelSide.entries.map { it to it.label }, s.panelSide) { v -> Prefs.update { it.copy(panelSide = v) } }
         SliderRow("Side panel width", s.panelWidthPct, 20..45, 1, { "$it%" }) { v -> Prefs.update { it.copy(panelWidthPct = v) } }
-        SliderRow("Max height of cards above/below the camera", s.stripHeightDp, 120..400, 10, { "$it dp" }) { v ->
+        SliderRow("Cards above/below the camera: max height", s.stripHeightDp, 120..400, 10, { "$it dp" }) { v ->
             Prefs.update { it.copy(stripHeightDp = v) }
         }
-        Hint("Cards above/below the camera are only as tall as their content, up to this height. Choose where each card goes in Weather & calendar, Zmanim and Widgets.")
+        Hint("Cards above or below the camera are only as tall as their content, up to this height.")
         ChoiceRow("Orientation", OrientationMode.entries.map { it to it.label }, s.orientation) { v -> Prefs.update { it.copy(orientation = v) } }
     }
-    SectionHeader("Card sizes", "Height in the side panel (Auto = as tall as the content) and relative width when above/below the camera.")
+    SectionHeader("Card sizes", "Height in the side panel (Auto = as tall as the content) and width when above/below the camera.")
     SettingsCard {
         SIZED_CARDS.forEachIndexed { i, (key, name) ->
             if (i > 0) ThinDivider()
@@ -379,7 +392,7 @@ private fun DisplaySection(s: AppSettings) {
             SliderRow("Height in side panel", s.cardHeights[key] ?: 0, 0..700, 20, { if (it == 0) "Auto" else "$it dp" }) { v ->
                 Prefs.update { st -> st.copy(cardHeights = if (v == 0) st.cardHeights - key else st.cardHeights + (key to v)) }
             }
-            SliderRow("Width above/below the camera", s.cardWidths[key] ?: defaultWidth(key), 3..40, 1, { "\u00D7" + String.format(java.util.Locale.US, "%.1f", it / 10f) }) { v ->
+            SliderRow("Width above/below the camera", s.cardWidths[key] ?: defaultWidth(key), 3..40, 1, { "\u00D7" + String.format(Locale.US, "%.1f", it / 10f) }) { v ->
                 Prefs.update { st -> st.copy(cardWidths = st.cardWidths + (key to v)) }
             }
         }
@@ -388,22 +401,7 @@ private fun DisplaySection(s: AppSettings) {
             Text("Reset all card sizes")
         }
     }
-    SectionHeader("Clock bar", "Time, date, Hebrew date, parsha, and any zmanim you put \"next to the time\".")
-    SettingsCard {
-        ChoiceRow("Clock", ClockPlacement.entries.map { it to it.label }, s.clockPlacement) { v -> Prefs.update { it.copy(clockPlacement = v) } }
-        SwitchRow("24-hour time", null, s.use24h) { v -> Prefs.update { it.copy(use24h = v) } }
-        SwitchRow("Show seconds", null, s.showSeconds) { v -> Prefs.update { it.copy(showSeconds = v) } }
-        SwitchRow("Hebrew date next to the clock", "Advances at shkiah.", s.showHebrewDate) { v ->
-            Prefs.update { it.copy(showHebrewDate = v) }
-        }
-        SwitchRow("Hebrew date in Hebrew letters", "\u05D8\u05F4\u05D6 \u05DB\u05E1\u05DC\u05D5 \u05EA\u05E9\u05E4\u05F4\u05D6 instead of 16 Kislev 5787. Also used for holiday names.", s.hebrewDateHebrew) { v ->
-            Prefs.update { it.copy(hebrewDateHebrew = v) }
-        }
-        SwitchRow("Parsha and today's holiday next to the date", null, s.clockShowParsha) { v ->
-            Prefs.update { it.copy(clockShowParsha = v) }
-        }
-        Hint("Zmanim can sit in the clock bar too: Settings \u2192 Zmanim \u2192 \"All next to the time\".")
-    }
+    SectionHeader("Brightness")
     SettingsCard {
         SliderRow("Daytime brightness", s.dayBrightnessPct, 0..100, 5, { if (it == 0) "System" else "$it%" }) { v ->
             Prefs.update { it.copy(dayBrightnessPct = v) }
@@ -425,37 +423,64 @@ private fun hourLabel(h: Int) = when {
     else -> "${h - 12} PM"
 }
 
-// ---------------------------------------------------------------- Weather, calendar, zmanim
+// ---------------------------------------------------------------- Clock & Hebrew date
 
 @Composable
-private fun InfoSection(activity: MainActivity, s: AppSettings) {
+private fun ClockSection(s: AppSettings) {
+    SectionHeader(
+        "Clock & Hebrew date",
+        "The bar with the time. Left to right: time, date and Hebrew date, your events in red, then any zmanim set to \"Next to the time\"."
+    )
+    SettingsCard {
+        ChoiceRow("Clock bar", ClockPlacement.entries.map { it to it.label }, s.clockPlacement) { v -> Prefs.update { it.copy(clockPlacement = v) } }
+        SwitchRow("24-hour time", null, s.use24h) { v -> Prefs.update { it.copy(use24h = v) } }
+        SwitchRow("Show seconds", null, s.showSeconds) { v -> Prefs.update { it.copy(showSeconds = v) } }
+    }
+    SettingsCard {
+        SwitchRow("Show the Hebrew date", null, s.showHebrewDate) { v -> Prefs.update { it.copy(showHebrewDate = v) } }
+        if (s.showHebrewDate) {
+            SwitchRow(
+                "In Hebrew letters",
+                "\u05DB\u05F4\u05D6 \u05DB\u05E1\u05DC\u05D5 \u05EA\u05E9\u05E4\u05F4\u05D6 instead of 27 Kislev 5787. Also used for holiday and parsha names.",
+                s.hebrewDateHebrew
+            ) { v -> Prefs.update { it.copy(hebrewDateHebrew = v) } }
+            ChoiceRow("Moves to the next day", HebChange.entries.map { it to it.label }, s.hebChange) { v -> Prefs.update { it.copy(hebChange = v) } }
+            SwitchRow(
+                "Say when it's the evening date",
+                "After it moves, shows \u05DC\u05D9\u05DC \u05DB\u05F4\u05D7 \u05DB\u05E1\u05DC\u05D5 (\"Night of 28 Kislev\"), so it's clear why it's a day ahead of the regular date.",
+                s.hebNightLabel
+            ) { v -> Prefs.update { it.copy(hebNightLabel = v) } }
+            SwitchRow("This week's parsha and today's holiday", "Shown after the Hebrew date.", s.clockShowParsha) { v ->
+                Prefs.update { it.copy(clockShowParsha = v) }
+            }
+        }
+    }
+    Hint("Zmanim and your own events can also go in this bar: see Zmanim, and Calendar & events.")
+}
+
+// ---------------------------------------------------------------- Weather
+
+@Composable
+private fun WeatherSection(activity: MainActivity, s: AppSettings) {
     val scope = rememberCoroutineScope()
     var query by remember { mutableStateOf("") }
     var results by remember { mutableStateOf<List<Place>>(emptyList()) }
     var searching by remember { mutableStateOf(false) }
-    var calendars by remember { mutableStateOf<List<CalInfo>>(emptyList()) }
-    val tick by AppState.resumeTick.collectAsState()
-    var permTick by remember { mutableStateOf(0) }
-    val hasCal = remember(tick, permTick) { CalendarRepository.hasPermission(activity) }
-    val calPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { permTick++ }
-    LaunchedEffect(hasCal) { if (hasCal) calendars = CalendarRepository.calendars(activity) }
 
-    SectionHeader("Where each card goes", "Side panel, above the camera, below the camera, or hidden.")
+    SectionHeader("Weather", "From Open-Meteo: free, no ads. Tap the weather card for the full forecast.")
     SettingsCard {
-        ChoiceRow("Weather", placementOptions, s.weatherPlacement) { v -> Prefs.update { it.copy(weatherPlacement = v) } }
-        ChoiceRow("Month calendar with Hebrew dates", placementOptions, s.monthPlacement) { v -> Prefs.update { it.copy(monthPlacement = v) } }
-        ChoiceRow("Upcoming events", placementOptions, s.agendaPlacement) { v -> Prefs.update { it.copy(agendaPlacement = v) } }
-        ChoiceRow("Shabbos & Yom Tov times", placementOptions, s.zmanimPlacement) { v -> Prefs.update { it.copy(zmanimPlacement = v) } }
+        ChoiceRow("Weather card", placementOptions, s.weatherPlacement) { v -> Prefs.update { it.copy(weatherPlacement = v) } }
+        Hint("Hidden: the temperature still shows small at the end of the clock bar.")
+        ChoiceRow("Units", listOf(true to "\u00B0F, mph, inches", false to "\u00B0C, km/h, mm"), s.fahrenheit) { v -> Prefs.update { it.copy(fahrenheit = v) } }
     }
-
-    SectionHeader("Location", "Used for weather, sunset (Hebrew date), candle lighting and holidays. Open-Meteo and Hebcal: free, no ads.")
+    SectionHeader("Location", "Also used for holidays, parsha, the weekly candle lighting, and Hebcal zmanim.")
     SettingsCard {
         Text(
             if (s.weatherPlace.isBlank()) "Location: not set" else "Location: ${s.weatherPlace}",
             color = Palette.Text, fontSize = 15.sp, modifier = Modifier.padding(vertical = 6.dp)
         )
         Row(verticalAlignment = Alignment.CenterVertically) {
-            OutlinedTextField(query, { query = it }, label = { Text("Search town or ZIP area") }, singleLine = true, modifier = Modifier.weight(1f))
+            OutlinedTextField(query, { query = it; AppState.touch() }, label = { Text("Search town or city") }, singleLine = true, modifier = Modifier.weight(1f))
             Spacer(Modifier.width(10.dp))
             Button(onClick = {
                 searching = true
@@ -476,61 +501,135 @@ private fun InfoSection(activity: MainActivity, s: AppSettings) {
                     .clickable {
                         Prefs.update { it.copy(weatherPlace = "${p.name}, ${p.detail}", weatherLat = p.lat, weatherLon = p.lon) }
                         results = emptyList()
-                        scope.launch {
-                            WeatherRepository.refresh(Prefs.current)
-                            ZmanimRepository.refresh(Prefs.current)
-                        }
+                        scope.launch { WeatherRepository.refresh(Prefs.current) }
                     }
                     .padding(vertical = 8.dp)
             )
         }
-        ChoiceRow("Units", listOf(true to "\u00B0F, mph", false to "\u00B0C, km/h"), s.fahrenheit) { v -> Prefs.update { it.copy(fahrenheit = v) } }
     }
+}
 
-    SectionHeader("Month calendar")
+// ---------------------------------------------------------------- Calendar & events
+
+@Composable
+private fun CalendarSection(activity: MainActivity, s: AppSettings) {
+    var calendars by remember { mutableStateOf<List<CalInfo>>(emptyList()) }
+    var writable by remember { mutableStateOf<List<CalInfo>>(emptyList()) }
+    val tick by AppState.resumeTick.collectAsState()
+    var permTick by remember { mutableStateOf(0) }
+    val canRead = remember(tick, permTick) { CalendarRepository.hasPermission(activity) }
+    val canWrite = remember(tick, permTick) { EventStore.canWrite(activity) }
+    val backup by EventStore.status.collectAsState()
+    val calPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        permTick++
+        if (EventStore.canWrite(activity)) EventStore.backupAll(activity)
+    }
+    LaunchedEffect(canRead, canWrite) {
+        if (canRead) calendars = CalendarRepository.calendars(activity)
+        if (canWrite) writable = withContext(Dispatchers.IO) { EventStore.writableCalendars(activity) }
+    }
+    var editing by remember { mutableStateOf<Pair<CustomEvent?, LocalDate>?>(null) }
+
+    SectionHeader("Calendar & events", "Tap the month card for the big calendar, where you can also add and edit events.")
     SettingsCard {
-        SwitchRow("Hebrew day numbers in letters", "Shows \u05D6\u05F3 instead of 7. The first of each Hebrew month shows its name.", s.hebrewLetters) { v ->
+        ChoiceRow("Month calendar", placementOptions, s.monthPlacement) { v -> Prefs.update { it.copy(monthPlacement = v) } }
+        ChoiceRow("Upcoming events list", placementOptions, s.agendaPlacement) { v -> Prefs.update { it.copy(agendaPlacement = v) } }
+        if (s.agendaPlacement != Placement.OFF) {
+            SliderRow("Upcoming events: days ahead", s.calendarDays, 1..14, 1, { "$it" }) { v -> Prefs.update { it.copy(calendarDays = v) } }
+        }
+    }
+    SettingsCard {
+        Text("Month calendar", color = Palette.Text, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+        SwitchRow("Hebrew day numbers in letters", "\u05D6\u05F3 instead of 7. The 1st of each Hebrew month shows its name.", s.hebrewLetters) { v ->
             Prefs.update { it.copy(hebrewLetters = v) }
         }
-        SwitchRow(
-            "Hide the month title when the clock shows the date",
-            "Saves a line. Tap the weekday row to show the title and month arrows for a minute.",
-            s.monthCompactHeader
-        ) { v -> Prefs.update { it.copy(monthCompactHeader = v) } }
-        SwitchRow("List upcoming days under the calendar", "Holidays and Rosh Chodesh below the month grid. The parsha is left out when the clock already shows it.", s.monthShowList) { v ->
+        SwitchRow("Hide the month title", "Only while the clock bar already shows today's date.", s.monthCompactHeader) { v ->
+            Prefs.update { it.copy(monthCompactHeader = v) }
+        }
+        SwitchRow("List of upcoming days under the grid", "Holidays and Rosh Chodesh. The parsha is left out when the clock bar shows it.", s.monthShowList) { v ->
             Prefs.update { it.copy(monthShowList = v) }
         }
-        SwitchRow("Candle lighting & havdalah in that list", null, s.monthListCandles) { v ->
-            Prefs.update { it.copy(monthListCandles = v) }
+        if (s.monthShowList) {
+            SwitchRow("Include candle lighting & havdalah in that list", null, s.monthListCandles) { v ->
+                Prefs.update { it.copy(monthListCandles = v) }
+            }
         }
-        Hint("Holidays, Rosh Chodesh, candle lighting and the parsha come from Hebcal for your location. A location in Israel switches to the Israeli schedule automatically. Purple dot: holiday \u00B7 blue: Rosh Chodesh \u00B7 green: your own events.")
-        ChoiceRow("Candle lighting before sunset", listOf(18 to "18 min", 20 to "20 min", 22 to "22 min", 30 to "30 min", 40 to "40 min"), s.candleMinutes) { v ->
-            Prefs.update { it.copy(candleMinutes = v) }
+        Hint("Dots: purple holiday \u00B7 blue Rosh Chodesh \u00B7 green tablet-calendar event \u00B7 red your CamDeck event.")
+    }
+
+    SectionHeader("Your events", "Added here or in the big calendar. Saved in CamDeck, with a backup copy in the tablet's calendar.")
+    SettingsCard {
+        SwitchRow("Show events in red next to the time", "Each event has its own on/off and how many days early to start.", s.eventsInClock) { v ->
+            Prefs.update { it.copy(eventsInClock = v) }
+        }
+        ThinDivider()
+        val sorted = s.customEvents.sortedWith(compareBy({ it.date }, { it.start }))
+        if (sorted.isEmpty()) Hint("No events yet.")
+        val timeFmt = DateTimeFormatter.ofPattern(if (s.use24h) "HH:mm" else "h:mm a", Locale.US)
+        val dateFmt = DateTimeFormatter.ofPattern("EEE, MMM d, yyyy", Locale.getDefault())
+        sorted.forEach { ev ->
+            Row(
+                Modifier.fillMaxWidth().clickable { editing = ev to ev.date }.padding(vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(ev.title, color = Color(EventStore.RED), fontSize = 16.sp)
+                    val time = ev.start?.let { st -> " \u00B7 " + st.format(timeFmt) } ?: " \u00B7 all day"
+                    val rep = if (ev.repeat != Repeat.NONE) " \u00B7 " + ev.repeat.label.lowercase() else ""
+                    val backed = if (ev.phoneEventId > 0) " \u00B7 backed up" else " \u00B7 not backed up"
+                    Text(ev.date.format(dateFmt) + time + rep + backed, color = Palette.TextDim, fontSize = 12.sp)
+                }
+                Text("Edit", color = Palette.Accent, fontSize = 14.sp)
+            }
+        }
+        Button(onClick = { editing = null to LocalDate.now() }, modifier = Modifier.padding(vertical = 6.dp)) {
+            Icon(Icons.Filled.Add, null)
+            Spacer(Modifier.width(8.dp))
+            Text("Add event")
         }
     }
 
-    SectionHeader("Your calendar events", "Read-only. From calendars synced to this tablet (Samsung, Google\u2026). Shown as dots on the month and in Upcoming events.")
+    SectionHeader("Tablet calendar", "Shows the tablet's own calendars (Samsung, Google\u2026) and stores the backup copies.")
     SettingsCard {
-        if (!hasCal) {
-            CheckRow("Calendar access", "Needed to read your events", false, "Allow") {
-                calPermission.launch(Manifest.permission.READ_CALENDAR)
+        CheckRow(
+            "Calendar access",
+            when {
+                canWrite -> "Allowed: CamDeck reads your calendars and backs up its events."
+                canRead -> "Read-only: your calendars show, but CamDeck events aren't backed up yet."
+                else -> "Off: only CamDeck's own events show."
+            },
+            canWrite, if (canWrite) null else "Allow"
+        ) {
+            calPermission.launch(arrayOf(Manifest.permission.READ_CALENDAR, Manifest.permission.WRITE_CALENDAR))
+        }
+        if (canWrite) {
+            ThinDivider()
+            val options = listOf(-1L to "CamDeck (only on this tablet)") +
+                writable.filter { it.name != "CamDeck" }.map { it.id to "${it.name} \u00B7 ${it.account}" }
+            ChoiceRow("Back up CamDeck events to", options, if (writable.any { it.id == s.eventsCalendarId }) s.eventsCalendarId else -1L) { v ->
+                if (v != s.eventsCalendarId) {
+                    Prefs.update { it.copy(eventsCalendarId = v) }
+                    EventStore.backupAll(activity, force = true)
+                }
             }
-        } else {
-            SliderRow("Upcoming events: days ahead", s.calendarDays, 1..14, 1, { "$it" }) { v -> Prefs.update { it.copy(calendarDays = v) } }
-            if (calendars.isNotEmpty()) {
-                Text("Calendars (none ticked = all)", color = Palette.TextDim, fontSize = 13.sp, modifier = Modifier.padding(top = 6.dp))
-                calendars.forEach { cal ->
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Checkbox(checked = cal.id in s.calendarIds, onCheckedChange = { on ->
-                            Prefs.update { st -> st.copy(calendarIds = if (on) st.calendarIds + cal.id else st.calendarIds - cal.id) }
-                        })
-                        Text("${cal.name}  ", color = Palette.Text, fontSize = 15.sp)
-                        Text(cal.account, color = Palette.TextDim, fontSize = 12.sp)
-                    }
+            Hint("Pick a Google calendar to also have the backup saved online. Changing this makes new copies; remove old ones from the other calendar yourself if you don't want them.")
+            if (backup.isNotBlank()) Hint(backup)
+        }
+        if (canRead && calendars.isNotEmpty()) {
+            ThinDivider()
+            Text("Show these calendars (none ticked = all)", color = Palette.TextDim, fontSize = 13.sp, modifier = Modifier.padding(top = 6.dp))
+            calendars.forEach { cal ->
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(checked = cal.id in s.calendarIds, onCheckedChange = { on ->
+                        Prefs.update { st -> st.copy(calendarIds = if (on) st.calendarIds + cal.id else st.calendarIds - cal.id) }
+                    })
+                    Text("${cal.name}  ", color = Palette.Text, fontSize = 15.sp)
+                    Text(cal.account, color = Palette.TextDim, fontSize = 12.sp)
                 }
             }
         }
     }
+    editing?.let { (ev, day) -> EventEditorDialog(ev, day) { editing = null } }
 }
 
 // ---------------------------------------------------------------- Widgets
@@ -617,7 +716,24 @@ private fun KioskSection(activity: MainActivity, s: AppSettings) {
     var showRemoveOwner by remember { mutableStateOf(false) }
     var pinDraft by remember { mutableStateOf("") }
 
-    SectionHeader("Always on", "Each green dot removes one way One UI can close or bury the display.")
+    SectionHeader("Always on", "Keeps CamDeck on screen and on the main view.")
+    SettingsCard {
+        SliderRow(
+            "Go back to the main screen after no touch for", s.homeReturnSec, 0..600, 15,
+            { if (it == 0) "Never" else if (it < 60) "$it s" else if (it % 60 == 0) "${it / 60} min" else "${it / 60} min ${it % 60} s" }
+        ) { v -> Prefs.update { it.copy(homeReturnSec = v) } }
+        Hint("Inside CamDeck: closes Settings, the big weather/calendar views and the event editor, and goes back from one enlarged camera to all of them. Settings always get at least 2 minutes.")
+        ThinDivider()
+        SwitchRow("Start on boot", "Open CamDeck automatically after the tablet restarts.", s.startOnBoot) { v -> Prefs.update { it.copy(startOnBoot = v) } }
+        SwitchRow("Bring CamDeck back if another app stays open", "Outside CamDeck: if the home screen or another app is left open, CamDeck comes back to the front.", s.autoReturn) { v ->
+            Prefs.update { it.copy(autoReturn = v) }
+        }
+        if (s.autoReturn) {
+            SliderRow("Come back after", s.autoReturnSeconds, 10..300, 10, { "$it s" }) { v -> Prefs.update { it.copy(autoReturnSeconds = v) } }
+        }
+    }
+
+    SectionHeader("Stay in front", "Each green dot removes one way One UI can close or bury the display.")
     SettingsCard {
         CheckRow(
             "Use CamDeck as the Home app",
@@ -664,16 +780,6 @@ private fun KioskSection(activity: MainActivity, s: AppSettings) {
         }
         ThinDivider()
         Hint("Android's current opinion of this app: $bucket. \"Active\" means the system treats it as in use.")
-    }
-
-    SettingsCard {
-        SwitchRow("Start on boot", "Open the display automatically after the tablet restarts.", s.startOnBoot) { v -> Prefs.update { it.copy(startOnBoot = v) } }
-        SwitchRow("Return to the display automatically", "If another app or the home screen stays open, come back.", s.autoReturn) { v ->
-            Prefs.update { it.copy(autoReturn = v) }
-        }
-        if (s.autoReturn) {
-            SliderRow("Return after", s.autoReturnSeconds, 10..300, 10, { "$it s" }) { v -> Prefs.update { it.copy(autoReturnSeconds = v) } }
-        }
     }
 
     SectionHeader("Pin & lock")
@@ -860,9 +966,9 @@ private fun DiagnosticsSection(activity: MainActivity) {
 @Composable
 private fun BackupSection(activity: MainActivity, s: AppSettings) {
     var importText by remember { mutableStateOf("") }
-    SectionHeader("Backup", "Save your cameras and layout so a reinstall or a second tablet takes seconds.")
+    SectionHeader("Backup", "Save your cameras, layout and added events so a reinstall or a second tablet takes seconds.")
     SettingsCard {
-        Hint("The export includes your stream URLs (and their tokens), but not the GitHub token. Keep it private.")
+        Hint("The export includes your stream URLs (and their tokens) and your added events, but not the GitHub token. Keep it private.")
         OutlinedButton(onClick = {
             val json = s.copy(widgets = emptyList(), updateToken = "").toJson().toString(2)
             val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, json)
@@ -870,7 +976,7 @@ private fun BackupSection(activity: MainActivity, s: AppSettings) {
         }) { Text("Export settings") }
         SpacerV(10)
         OutlinedTextField(
-            importText, { importText = it }, label = { Text("Paste exported settings here") },
+            importText, { importText = it; AppState.touch() }, label = { Text("Paste exported settings here") },
             modifier = Modifier.fillMaxWidth().height(140.dp)
         )
         SpacerV(6)
