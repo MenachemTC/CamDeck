@@ -72,6 +72,8 @@ import com.menachem.camdeck.info.HebrewDate
 import com.menachem.camdeck.info.HolidayItem
 import com.menachem.camdeck.info.Weather
 import com.menachem.camdeck.info.WeatherRepository
+import com.menachem.camdeck.kiosk.CrashGuard
+import com.menachem.camdeck.util.SunCalc
 import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.time.DayOfWeek
@@ -125,7 +127,8 @@ fun panelItems(s: AppSettings, where: Placement): List<PanelItem> {
     if (s.monthPlacement == where) out += PanelItem.Month
     if (s.agendaPlacement == where) out += PanelItem.Agenda
     if (s.zPlacement == where) out += PanelItem.Daily
-    s.widgets.filter { it.placement == where }.forEach { out += PanelItem.Widget(it) }
+    // Safe mode after repeated crashes: Android widgets (the most likely outside cause) stay out.
+    if (!CrashGuard.safeMode) s.widgets.filter { it.placement == where }.forEach { out += PanelItem.Widget(it) }
     return out
 }
 
@@ -200,14 +203,28 @@ private fun timePattern(s: AppSettings) = when {
 
 /**
  * True once the Hebrew date has moved to tomorrow, per Settings → Clock & Hebrew date:
- * at shkiah or tzeis (from today's zmanim; the weather sunset is the fallback) or at midnight.
+ * at shkiah or tzeis, or at midnight. Where the time comes from, best first:
+ *  1. today's zmanim (Chabad.org / Hebcal, or today's preloaded copy);
+ *  2. calculated on the tablet from the weather location ([SunCalc]: sunset, or the sun 8.5°
+ *     down for tzeis), so it works with no internet and before anything has loaded;
+ *  3. the weather sunset (only if no location is set).
+ * Before, 2 didn't exist: with the zmanim not loaded yet (start-up) or failing, and National
+ * Weather Service weather (which has no sunset of its own), the date never rolled.
  */
 internal fun hebRolled(s: AppSettings, day: DailyZmanim.Day? = DailyZmanim.state.value.day): Boolean {
     val now = LocalDateTime.now()
     if (s.hebChange == HebChange.MIDNIGHT) return false
-    val key = if (s.hebChange == HebChange.TZEIS) "tzeis" else "shkiah"
+    val tzeis = s.hebChange == HebChange.TZEIS
+    val key = if (tzeis) "tzeis" else "shkiah"
     day?.entries?.firstOrNull { it.key == key }?.time?.let { t ->
         if (t.toLocalDate() == now.toLocalDate()) return now.isAfter(t)
+    }
+    val lat = s.weatherLat
+    val lon = s.weatherLon
+    if (lat != null && lon != null) {
+        val today = now.toLocalDate()
+        val t = if (tzeis) SunCalc.tzeis(today, lat, lon) else SunCalc.sunset(today, lat, lon)
+        if (t != null) return now.isAfter(t)
     }
     val sunset = WeatherRepository.state.value?.sunset ?: return false
     if (sunset.toLocalDate() != now.toLocalDate()) return false
@@ -349,11 +366,22 @@ fun ClockBar(s: AppSettings, updateReady: Boolean, setupIncomplete: Boolean, onO
     }
 }
 
-/** Clock pill floating over the video in camera-only layout. */
+/**
+ * Clock pill floating over the video in camera-only layout. Shows the Hebrew date (rolling over at
+ * shkiah / tzeis like the clock bar) and the next of your events in red, which used to exist only
+ * in the clock bar of the other layouts.
+ */
 @Composable
 fun MiniClockOverlay(s: AppSettings, modifier: Modifier) {
     val now = rememberNow()
     val weather by WeatherRepository.state.collectAsState()
+    val zst by DailyZmanim.state.collectAsState()
+    val minute = now / 60_000
+    val rolled = remember(minute, zst.day, s.hebChange) { hebRolled(s, zst.day) }
+    val hebDate = remember(minute, rolled, s.hebrewDateHebrew, s.hebNightLabel) {
+        HebrewDate.clockText(now, rolled, s.hebrewDateHebrew, s.hebNightLabel)
+    }
+    val events = remember(minute, s.customEvents, s.eventsInClock) { EventStore.clockItems(s) }
     Row(
         modifier
             .background(Color(0x99000000), RoundedCornerShape(50))
@@ -365,6 +393,16 @@ fun MiniClockOverlay(s: AppSettings, modifier: Modifier) {
             SimpleDateFormat(if (s.use24h) "HH:mm" else "h:mm a", Locale.getDefault()).format(Date(now)),
             color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.Medium
         )
+        if (s.showHebrewDate) {
+            Text(hebDate, color = Color(0xFFBFE3FF), fontSize = 17.sp, maxLines = 1)
+        }
+        events.firstOrNull()?.let { (day, ev) ->
+            Text(
+                eventLine(day, ev, s.use24h), color = Color(EventStore.RED), fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.widthIn(max = 260.dp)
+            )
+        }
         val w = weather
         if (s.weatherPlacement != Placement.OFF && w != null) {
             Text("${WeatherRepository.describe(w.code, w.isDay).first} ${w.temp.roundToInt()}\u00B0", color = Color.White, fontSize = 20.sp)
@@ -428,8 +466,13 @@ fun WeatherCard(s: AppSettings, modifier: Modifier) {
         val bounded = constraints.hasBoundedHeight
         val showHours = !bounded || maxHeight >= 110.dp
         val showDays = !bounded || maxHeight >= 190.dp
+        val ageMin = ((now - w.fetchedAt) / 60_000).toInt()
         Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)) {
             WeatherHeader(s, w)
+            // Old data is marked on every card size (it used to show only on tall cards).
+            if (!showDays && ageMin > 60) {
+                Text("\u26A0 Updated ${ageText(ageMin)} ago", color = Palette.Warn, fontSize = 10.sp, maxLines = 1)
+            }
             if (showHours) {
                 Spacer(Modifier.height(6.dp))
                 HourlyRow(s, w)
@@ -439,14 +482,20 @@ fun WeatherCard(s: AppSettings, modifier: Modifier) {
                 Box(Modifier.fillMaxWidth().height(1.dp).background(Color(0x33FFFFFF)))
                 Spacer(Modifier.height(4.dp))
                 DailyRow(w)
-                val ageMin = ((now - w.fetchedAt) / 60_000).toInt()
                 if (ageMin > 60) {
-                    Text("Updated $ageMin min ago", color = Palette.Warn, fontSize = 10.sp)
+                    Text("\u26A0 Updated ${ageText(ageMin)} ago", color = Palette.Warn, fontSize = 10.sp)
                 }
             }
         }
     }
     if (detail) WeatherDetailDialog(s, w) { detail = false }
+}
+
+/** "75 min" / "3 h" / "2 days". */
+private fun ageText(min: Int): String = when {
+    min < 120 -> "$min min"
+    min < 48 * 60 -> "${min / 60} h"
+    else -> "${min / 1440} days"
 }
 
 internal fun hm(t: LocalDateTime, use24h: Boolean): String =
